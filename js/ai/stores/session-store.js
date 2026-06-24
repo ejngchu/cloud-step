@@ -1,0 +1,375 @@
+/**
+ * SessionStore - 多轮会话管理
+ *
+ * 存储格式：JSON
+ * 存储位置：localStorage['session_{id}']
+ *
+ * 参考：
+ * - LangGraph Checkpointer（状态持久化）
+ * - LangChain SummarizationMiddleware（消息压缩）
+ * - OpenClaw Thread（会话隔离）
+ */
+
+const SESSION_PREFIX = 'session_';
+const ACTIVE_SESSION_KEY = 'yuntu_active_session';
+const MAX_ROUNDS_BEFORE_COMPRESS = 10;
+
+export class SessionStore {
+  constructor() {
+    this.current = this._loadOrCreate();
+  }
+
+  /**
+   * 创建新 session
+   */
+  _create() {
+    const id = 's_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    return {
+      id,
+      title: '',                // session 标题（LLM 生成，确认时更新）
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      phase: 'INTENT',           // INTENT / EXPLORER / ORCHESTRATOR / CONFIRMED / REJECTED
+      role: 'intent',            // 当前 agent 角色
+      rounds: [],                // 对话轮次（供 LLM 理解上下文，AI回复截断到300字）
+      keyDecisions: {},          // 关键决策（增量合并）
+      currentDraft: '',          // 当前方案 Markdown
+      compressed: null,          // 压缩后的上下文摘要
+      uiMessages: [],            // UI 完整对话历史（供刷新后恢复界面）
+    };
+  }
+
+  /**
+   * 加载或创建 session
+   */
+  _loadOrCreate() {
+    try {
+      // 优先恢复活跃 session
+      const activeId = localStorage.getItem(ACTIVE_SESSION_KEY);
+      if (activeId) {
+        const data = localStorage.getItem(SESSION_PREFIX + activeId);
+        if (data) {
+          const parsed = JSON.parse(data);
+          console.info('[SessionStore] 恢复 session:', parsed.id);
+          return parsed;
+        }
+      }
+    } catch (e) {
+      console.warn('[SessionStore] 恢复失败，创建新 session:', e.message);
+    }
+    const session = this._create();
+    this._save(session);
+    return session;
+  }
+
+  /**
+   * 保存 session
+   */
+  _save(session) {
+    const s = session || this.current;
+    s.updatedAt = Date.now();
+    try {
+      localStorage.setItem(SESSION_PREFIX + s.id, JSON.stringify(s));
+      localStorage.setItem(ACTIVE_SESSION_KEY, s.id);
+    } catch (e) {
+      console.error('[SessionStore] save 失败:', e.message);
+    }
+  }
+
+  /**
+   * 添加一轮对话
+   * @param {string} userMsg - 用户消息
+   * @param {string} aiMsg - AI 回复（摘要，最多 300 字）
+   * @param {object} decisions - 本轮决策（增量）
+   */
+  addRound(userMsg, aiMsg, decisions = {}) {
+    this.current.rounds.push({
+      user: userMsg,
+      ai: (aiMsg || '').substring(0, 300),
+      decisions,
+      ts: Date.now(),
+    });
+
+    // 合并关键决策
+    Object.assign(this.current.keyDecisions, decisions);
+
+    // 轮次过多时自动压缩
+    if (this.current.rounds.length > MAX_ROUNDS_BEFORE_COMPRESS && !this.current.compressed) {
+      console.info('[SessionStore] 轮次超过 ' + MAX_ROUNDS_BEFORE_COMPRESS + '，建议压缩');
+    }
+
+    this._save();
+  }
+
+  /**
+   * 压缩上下文（重新生成方案前调用）
+   * @param {function} llmCall - LLM 调用函数
+   * @returns {object} 压缩后的摘要
+   */
+  async compress(llmCall) {
+    const roundsText = this.current.rounds.map((r, i) =>
+      `第${i + 1}轮: 用户"${r.user}" → AI"${r.ai}" | 决策: ${JSON.stringify(r.decisions)}`
+    ).join('\n');
+
+    const prompt = `请将以下多轮对话压缩为结构化摘要：
+
+${roundsText}
+
+请返回 JSON：
+{
+  "destination": "...",
+  "days": null,
+  "people": {},
+  "budget": null,
+  "startCity": "...",
+  "transportMode": "...",
+  "preferences": {},
+  "modifications": [],
+  "summary": "一句话总结"
+}`;
+
+    try {
+      const result = await llmCall(prompt);
+      // 尝试解析 JSON，失败则用兜底解析
+      let compressed;
+      if (typeof result === 'string') {
+        try {
+          compressed = JSON.parse(result);
+        } catch {
+          // 尝试从文本中提取 JSON
+          const match = result.match(/\{[\s\S]*\}/);
+          compressed = match ? JSON.parse(match[0]) : { summary: result };
+        }
+      } else {
+        compressed = result;
+      }
+      this.current.compressed = compressed;
+      this._save();
+      console.info('[SessionStore] 上下文已压缩');
+      return compressed;
+    } catch (e) {
+      console.warn('[SessionStore] 压缩失败:', e.message);
+      return null;
+    }
+  }
+
+  /**
+   * 序列化为 Markdown（给 LLM 看）
+   */
+  toMarkdown() {
+    const s = this.current;
+    let md = `# Session ${s.id}\n`;
+    md += `**阶段**: ${s.phase} | **角色**: ${s.role} | **轮次**: ${s.rounds.length}\n\n`;
+
+    // 关键决策
+    md += `## 关键决策\n`;
+    if (Object.keys(s.keyDecisions).length > 0) {
+      for (const [k, v] of Object.entries(s.keyDecisions)) {
+        md += `- ${k}: ${JSON.stringify(v)}\n`;
+      }
+    } else {
+      md += '- （暂无）\n';
+    }
+
+    // 对话轮次
+    md += `\n## 对话轮次\n`;
+    if (s.rounds.length === 0) {
+      md += '（暂无）\n';
+    } else {
+      s.rounds.forEach((r, i) => {
+        md += `${i + 1}. 用户: ${r.user}\n   AI: ${r.ai}\n   决策: ${JSON.stringify(r.decisions)}\n`;
+      });
+    }
+
+    // 压缩摘要
+    if (s.compressed) {
+      md += `\n## 压缩摘要\n\`\`\`json\n${JSON.stringify(s.compressed, null, 2)}\n\`\`\`\n`;
+    }
+
+    return md;
+  }
+
+  /**
+   * 更新阶段
+   */
+  setPhase(phase) {
+    this.current.phase = phase;
+    this._save();
+  }
+
+  /**
+   * 更新角色
+   */
+  setRole(role) {
+    this.current.role = role;
+    this._save();
+  }
+
+  /**
+   * 设置当前方案
+   */
+  setDraft(draft) {
+    this.current.currentDraft = draft;
+    this._save();
+  }
+
+  /**
+   * 获取轮次数
+   */
+  get roundCount() {
+    return this.current.rounds.length;
+  }
+
+  /**
+   * 获取修改轮次数（仅 ORCHESTRATOR 阶段的修改轮次）
+   */
+  get modifyRoundCount() {
+    return this.current.rounds.filter(r => r.decisions && r.decisions.modification).length;
+  }
+
+  /**
+   * 获取关键决策
+   */
+  get decisions() {
+    return this.current.keyDecisions;
+  }
+
+  /**
+   * 获取当前方案
+   */
+  get draft() {
+    return this.current.currentDraft;
+  }
+
+  /**
+   * 获取 UI 对话历史
+   */
+  get uiMessages() {
+    return this.current.uiMessages || [];
+  }
+
+  /**
+   * 添加一条 UI 消息（完整内容，供刷新恢复）
+   * @param {string} role - 'user' / 'bot' / 'draft' / 'system'
+   * @param {string} content - 消息内容
+   * @param {object} meta - 额外元数据（如 draft 内容、source 等）
+   */
+  addUIMessage(role, content, meta = {}) {
+    this.current.uiMessages.push({
+      role,
+      content,
+      meta,
+      ts: Date.now(),
+    });
+    // 防止 uiMessages 过大（最多保留 100 条）
+    if (this.current.uiMessages.length > 100) {
+      this.current.uiMessages = this.current.uiMessages.slice(-100);
+    }
+    this._save();
+  }
+
+  /**
+   * 创建新 session（放弃当前）
+   */
+  newSession() {
+    this.current = this._create();
+    this._save();
+    console.info('[SessionStore] 新建 session:', this.current.id);
+    return this.current;
+  }
+
+  /**
+   * 列出所有 session（按更新时间倒序）
+   * @returns {Array} 不含完整内容，仅元信息
+   */
+  listAll() {
+    const sessions = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(SESSION_PREFIX)) continue;
+      try {
+        const data = JSON.parse(localStorage.getItem(key));
+        sessions.push({
+          id: data.id,
+          title: data.title || this._autoTitle(data),
+          destination: data.keyDecisions?.destination || null,
+          days: data.keyDecisions?.days || null,
+          phase: data.phase,
+          createdAt: data.createdAt,
+          updatedAt: data.updatedAt,
+          isActive: data.id === localStorage.getItem(ACTIVE_SESSION_KEY),
+        });
+      } catch { /* skip corrupted entries */ }
+    }
+    return sessions.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /**
+   * 切换到指定 session（不会删除当前 session）
+   * @param {string} sessionId - 目标 session ID
+   * @returns {object|null}
+   */
+  switchTo(sessionId) {
+    const raw = localStorage.getItem(SESSION_PREFIX + sessionId);
+    if (!raw) return null;
+    this.current = JSON.parse(raw);
+    localStorage.setItem(ACTIVE_SESSION_KEY, sessionId);
+    console.info('[SessionStore] 切换到 session:', sessionId);
+    return this.current;
+  }
+
+  /**
+   * 删除指定 session
+   * @param {string} sessionId
+   */
+  delete(sessionId) {
+    localStorage.removeItem(SESSION_PREFIX + sessionId);
+    if (this.current.id === sessionId) {
+      const all = this.listAll();
+      if (all.length > 0) {
+        this.switchTo(all[0].id);
+      } else {
+        this.newSession();
+      }
+    }
+    console.info('[SessionStore] 删除 session:', sessionId);
+  }
+
+  /**
+   * 简单的占位标题生成（keyDecisions 不全时使用）
+   * @param {object} sessionData
+   * @returns {string}
+   */
+  _autoTitle(sessionData) {
+    const d = sessionData.keyDecisions || {};
+    const parts = [];
+    if (d.destination) parts.push(d.destination);
+    if (d.days) parts.push(`${d.days}日游`);
+    return parts.join('·') || '新旅程';
+  }
+
+  /**
+   * 设置 session 标题
+   * @param {string} title
+   */
+  setTitle(title) {
+    this.current.title = title;
+    this._save();
+  }
+
+  /**
+   * 静态方法：加载最新的 session
+   */
+  static loadLatest() {
+    try {
+      const keys = Object.keys(localStorage).filter(k => k.startsWith(SESSION_PREFIX));
+      if (!keys.length) return null;
+      const latestKey = keys.sort().pop();
+      return JSON.parse(localStorage.getItem(latestKey));
+    } catch {
+      return null;
+    }
+  }
+}
+
+export default SessionStore;

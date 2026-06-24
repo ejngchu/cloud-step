@@ -1,0 +1,433 @@
+/* ==========================================================
+   云途 · AI 旅行规划师 — 全局样式
+   品牌色：青蓝 → 紫 → 粉紫渐变
+   布局：顶栏 + 左对话 + 右行程 双栏
+   ========================================================== */
+
+/* ---------- 0. CSS 变量（主题色 / 尺寸 / 间距） ---------- */
+:root {
+  /* 品牌色 */
+  --primary: #0EA5E9;           /* 青蓝 */
+  --primary-dark: #0369A1;      /* 深青 */
+  --primary-soft: #E0F2FE;      /* 浅青 */
+  --accent: #F59E0B;            /* 琥珀 */
+  --accent-soft: #FEF3C7;       /* 浅琥珀 */
+  --success: #10B981;           /* 绿色 */
+  --success-soft: #D1FAE5;
+  --danger: #EF4444;            /* 红色 */
+  --danger-soft: #FEE2E2;
+  --purple: #6366F1;            /* 紫色 */
+  --pink: #EC4899;              /* 粉色 */
+  --gradient: linear-gradient(135deg, #0EA5E9 0%, #6366F1 50%, #A855F7 100%);
+  --gradient-soft: linear-gradient(135deg, #E0F2FE 0%, #EDE9FE 100%);
+
+  /* 文字色 */
+  --text-main: #0F172A;         /* 深色主文字 */
+  --text-sub: #475569;          /* 次级 */
+  --text-muted: #94A3B8;        /* 轻级 */
+  --text-invert: #FFFFFF;
+
+  /* 背景色 */
+  --bg: #F8FAFC;                /* 页面背景 */
+  --bg-card: #FFFFFF;           /* 卡片背景 */
+  --bg-dark: #0F172A;           /* 深色底 */
+  --border: #E2E8F0;            /* 边框 */
+  --border-dark: #CBD5E1;       /* 深边框 */
+
+  /* 阴影 */
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08);
+  --shadow-lg: 0 12px 32px rgba(15, 23, 42, 0.12);
+  --shadow-focus: 0 0 0 4px rgba(14, 165, 233, 0.15);
+
+  /* 尺寸 / 间距 */
+  --radius-sm: 8px;
+  --radius: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+
+  /* 动画 */
+  --ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --fast: 150ms;
+  --normal: 250ms;
+  --slow: 450ms;
+
+  /* 布局 */
+  --topbar-h: 72px;
+  --footer-h: 60px;
+}
+
+/* ---------- 1. 基础 reset ---------- */
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html, body {
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei",
+               "Helvetica Neue", Arial, sans-serif;
+  color: var(--text-main);
+  background: var(--bg);
+  line-height: 1.55;
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  height: 100vh;
+  overflow: hidden;  /* 锁死：让左右两栏各自独立滚动，不产生页面级滚动 */
+}
+
+a { color: var(--primary); text-decoration: none; }
+a:hover { color: var(--primary-dark); }
+
+button {
+  font-family: inherit;
+  cursor: pointer;
+  border: none;
+  background: none;
+}
+
+select, input, textarea {
+  font-family: inherit;
+  font-size: 14px;
+  color: var(--text-main);
+}
+
+/* 动画关键帧（各模块复用） */
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes slideInRight {
+  from { opacity: 0; transform: translateX(12px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.5; transform: scale(1.15); }
+}
+
+@keyframes bounce {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
+  30% { transform: translateY(-4px); opacity: 1; }
+}
+
+/* ---------- 2. 顶栏 ---------- */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  background: linear-gradient(90deg, #0F172A, #1E293B);
+  color: var(--text-invert);
+  padding: 14px 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  flex-wrap: wrap;
+  box-shadow: var(--shadow-md);
+}
+
+.topbar .brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-shrink: 0;
+}
+
+.topbar .logo {
+  width: 44px;
+  height: 44px;
+  background: var(--gradient);
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  flex-shrink: 0;
+  box-shadow: 0 4px 16px rgba(99, 102, 241, 0.4);
+}
+
+.brand-text h1 {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.3;
+}
+
+.brand-text small {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+/* 行程参数 */
+.trip-params {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.param-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.param-group label {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.param-group select,
+.param-group input {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  color: var(--text-invert);
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  min-width: 80px;
+  transition: all var(--fast) var(--ease);
+}
+
+.param-group select:hover,
+.param-group input:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.25);
+}
+
+.param-group select:focus,
+.param-group input:focus {
+  outline: none;
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: var(--shadow-focus);
+  border-color: var(--primary);
+}
+
+.param-group select option {
+  color: var(--text-main);
+  background: var(--bg-card);
+}
+
+/* 主按钮 */
+.primary-btn {
+  background: var(--gradient);
+  color: var(--text-invert);
+  padding: 10px 22px;
+  border-radius: var(--radius-sm);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  transition: all var(--normal) var(--ease);
+  box-shadow: 0 4px 14px rgba(99, 102, 241, 0.35);
+}
+
+.primary-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 8px 22px rgba(99, 102, 241, 0.45);
+}
+
+.primary-btn:active {
+  transform: translateY(0);
+}
+
+/* ---------- 3. 主体双栏布局 ---------- */
+.main-layout {
+  display: grid;
+  grid-template-columns: 1fr 1.4fr;
+  gap: 20px;
+  padding: 20px 28px;
+  max-width: 1400px;
+  margin: 0 auto;
+  height: calc(100vh - var(--topbar-h) - var(--footer-h));
+  box-sizing: border-box;
+}
+
+/* 响应式：窄屏 */
+@media (max-width: 1200px) {
+  .main-layout {
+    grid-template-columns: 1fr 1.2fr;
+  }
+}
+
+@media (max-width: 900px) {
+  .main-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ---------- 4. 通用面板容器 ---------- */
+.chat-panel,
+.itinerary-panel {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-shadow: var(--shadow-sm);
+}
+
+/* 视图切换器（右侧顶栏内的工具条） */
+.view-switcher {
+  padding: 14px 24px;
+  background: #FFFFFF;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.breadcrumb .crumb {
+  color: var(--text-sub);
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  font-weight: 500;
+  transition: all var(--fast) var(--ease);
+}
+
+.breadcrumb .crumb.active {
+  background: linear-gradient(135deg, #E0F2FE, #EDE9FE);
+  color: var(--primary-dark);
+  font-weight: 600;
+}
+
+.summary-mini {
+  display: flex;
+  gap: 18px;
+  font-size: 12.5px;
+  color: var(--text-sub);
+}
+
+.summary-mini .mini-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.summary-mini .mini-item strong {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+/* 视图容器 */
+.view {
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.view[hidden] {
+  display: none;
+}
+
+/* 自定义滚动条（右侧行程滚动条） */
+.view::-webkit-scrollbar,
+.chat-body::-webkit-scrollbar {
+  width: 8px;
+}
+
+.view::-webkit-scrollbar-track,
+.chat-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.view::-webkit-scrollbar-thumb,
+.chat-body::-webkit-scrollbar-thumb {
+  background: var(--border-dark);
+  border-radius: 4px;
+}
+
+.view::-webkit-scrollbar-thumb:hover,
+.chat-body::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* ---------- 5. 底栏 ---------- */
+.footer {
+  background: var(--bg-dark);
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 12px;
+  padding: 16px 28px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.footer-inner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.footer .footer-sep {
+  margin: 0 6px;
+  color: rgba(255, 255, 255, 0.3);
+}
+
+.roadmap-bar {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 11.5px;
+}
+
+/* ---------- 6. 通用按钮样式（快捷按钮等） ---------- */
+.quick-btn {
+  padding: 6px 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: var(--text-sub);
+  transition: all var(--fast) var(--ease);
+  white-space: nowrap;
+}
+
+.quick-btn:hover {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary-dark);
+}
+
+/* ---------- 7. 通用 tag 标签 ---------- */
+.tag {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  margin-left: 6px;
+  white-space: nowrap;
+}
+
+.tag-new { background: var(--success-soft); color: #065F46; }
+.tag-swap { background: var(--accent-soft); color: #92400E; }
+.tag-indoor { background: var(--primary-soft); color: var(--primary-dark); }
+.tag-rest { background: #F3E8FF; color: #6B21A8; }
+.tag-budget { background: #FEF3C7; color: #B45309; }
+.tag-family { background: #DBEAFE; color: #1E3A8A; }
+
+/* ---------- 8. 通用辅助类 ---------- */
+.hidden { display: none !important; }
+.text-center { text-align: center; }
+.text-right { text-align: right; }
+.muted { color: var(--text-muted); }
+
+/* 动画入场 */
+.fade-in { animation: fadeIn var(--normal) var(--ease); }
+.slide-in { animation: slideInRight var(--normal) var(--ease); }

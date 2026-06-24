@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>云途 · AI 旅行规划师</title>
+  <meta name="description" content="由 AI 驱动的旅行规划与全程陪跑智能体 — 随你而变，自适应调整的完整旅行方案" />
+
+  <!-- 全局样式 -->
+  <link rel="stylesheet" href="css/app.css" />
+  <link rel="stylesheet" href="css/overview.css" />
+  <link rel="stylesheet" href="css/chat.css" />
+</head>
+<body>
+
+  <!-- ================== 顶栏（品牌 + 行程参数） ================== -->
+  <header class="topbar" data-role="topbar">
+    <div class="brand">
+      <div class="logo">🧭</div>
+      <div class="brand-text">
+        <h1>云途 · AI 旅行规划师</h1>
+        <small>Cloud-Step Travel Copilot · 初赛 Demo</small>
+      </div>
+    </div>
+
+    <!-- 行程参数控制（可扩展） -->
+    <div class="trip-params" data-role="trip-params">
+      <div class="param-group">
+        <label for="destSelect">目的地</label>
+        <select id="destSelect" data-param="destination">
+          <option value="qingdao-weihai">青岛-威海 · 海滨亲子</option>
+          <option value="chengdu">成都 · 慢生活</option>
+          <option value="lijiang-dali">丽江-大理 · 文艺漫游</option>
+        </select>
+      </div>
+
+      <div class="param-group">
+        <label for="daysInput">天数</label>
+        <select id="daysInput" data-param="days">
+          <option value="3">3 天</option>
+          <option value="4">4 天</option>
+          <option value="5" selected>5 天</option>
+          <option value="6">6 天</option>
+          <option value="7">7 天</option>
+        </select>
+      </div>
+
+      <div class="param-group">
+        <label for="budgetInput">总预算（¥）</label>
+        <input type="number" id="budgetInput" data-param="budget"
+               value="8000" min="1000" max="100000" step="500" />
+      </div>
+
+      <div class="param-group">
+        <label for="peopleInput">人数</label>
+        <input type="number" id="peopleInput" data-param="people"
+               value="4" min="1" max="20" step="1" />
+      </div>
+
+      <div class="param-group">
+        <label for="startCityInput">出发城市</label>
+        <select id="startCityInput" data-param="startCity">
+          <option value="shanghai">上海</option>
+          <option value="beijing">北京</option>
+          <option value="guangzhou">广州</option>
+          <option value="shenzhen">深圳</option>
+          <option value="hangzhou">杭州</option>
+          <option value="chengdu">成都</option>
+        </select>
+      </div>
+
+      <div class="param-group param-toggle" title="启用后将通过 LLM 动态补充网红打卡、本地特色、季节限定等实时 POI">
+        <label>
+          <input type="checkbox" id="useDynamicPOI" data-param="useDynamicPOI" />
+          <span>🔥 实时网红</span>
+        </label>
+      </div>
+
+      <div class="param-group param-toggle" title="启用后将优先选择亲子友好景点和更轻松节奏">
+        <label>
+          <input type="checkbox" id="hasKids" data-param="hasKids" />
+          <span>👶 亲子友好</span>
+        </label>
+      </div>
+
+      <button class="primary-btn" id="generateBtn" data-action="generate">
+        ✨ AI 生成行程
+      </button>
+    </div>
+  </header>
+
+  <!-- ================== 主体：左对话 + 右行程 双栏 ================== -->
+  <main class="main-layout">
+
+    <!-- 左侧：对话面板 -->
+    <aside class="chat-panel" data-role="chat-panel">
+      <div class="chat-header">
+        <div class="chat-avatar">🧭</div>
+        <div class="chat-meta">
+          <h3>云途 · AI 旅行助手</h3>
+          <small>
+            <span class="live-dot"></span>
+            在线 · 已为 <span id="userCount">3,241</span> 位用户规划
+          </small>
+        </div>
+      </div>
+
+      <!-- 对话消息体 -->
+      <div class="chat-body" id="chatBody" data-role="chat-body">
+        <!-- JS 注入消息 -->
+      </div>
+
+      <!-- 快捷反馈区已移除（2026-06-20） -->
+
+      <!-- 通用快捷按钮（常驻显示） -->
+      <div class="quick-actions" data-role="quick-actions">
+        <span class="quick-hint">💡 快捷指令：</span>
+        <!-- JS 注入通用快捷按钮 -->
+      </div>
+
+      <!-- 对话输入框 -->
+      <div class="chat-input-wrap">
+        <div class="chat-input">
+          <textarea id="chatInput" placeholder="告诉云途你的需求或反馈…（回车发送，Shift+回车换行）" rows="2"></textarea>
+          <button class="send-btn" id="sendBtn" data-action="send">发送</button>
+        </div>
+        <div class="input-hint">
+          <small>提示：你可以在右侧<b>点击或右键</b>任一行程项，我会自动把相关信息传送到这里</small>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 右侧：行程展示区（单页视图：总览 + 所有天详情） -->
+    <section class="itinerary-panel" data-role="itinerary-panel">
+
+      <!-- 视图切换 + 面包屑 -->
+      <div class="view-switcher" data-role="view-switcher">
+        <nav class="breadcrumb" id="breadcrumb">
+          <span class="crumb active">完整行程</span>
+        </nav>
+
+        <div class="summary-mini" id="summaryMini">
+          <!-- JS 注入 行程摘要 -->
+        </div>
+      </div>
+
+      <!-- ------- 单页视图：总览 + 所有天详情 ------- -->
+      <div class="view view-overview" id="viewOverview" data-view="overview">
+
+        <!-- 行程头部 -->
+        <div class="summary-cards" id="summaryCards">
+          <!-- JS 注入头部信息 -->
+        </div>
+
+        <!-- 所有天的完整详情 -->
+        <div class="day-cards" id="dayCards">
+          <!-- JS 注入每天的卡片 -->
+        </div>
+      </div>
+
+    </section>
+  </main>
+
+  <!-- ================== 底栏（版本信息 + 可扩展说明） ================== -->
+  <footer class="footer">
+    <div class="footer-inner">
+      <div>
+        <span>🧭 云途 · v0.1-alpha（初赛版）</span>
+        <span class="footer-sep">·</span>
+        <small>数据来源：公开 POI 信息 · 景点/餐厅数据结构化整理</small>
+      </div>
+      <div class="footer-right">
+        <small>💡 数据接口：当前为"结构化 JSON 数据库"（适配器模式，可扩展至 API/爬虫）</small>
+      </div>
+    </div>
+    <div class="roadmap-bar">
+      <small>🚧 后续可扩展：照片上传 · 自动攻略生成 · 社交分享日志 · 真实地图 · 天气 API · 票务数据接口</small>
+    </div>
+  </footer>
+
+  <!-- ================== JS 模块（ESM 模块系统，自动处理依赖关系） ================== -->
+  <script type="module" src="js/main.js"></script>
+
+</body>
+</html>

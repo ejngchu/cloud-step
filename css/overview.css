@@ -1,0 +1,367 @@
+/* ============================================================
+   云途 · 行程面板样式（丰富版）
+   ============================================================ */
+
+/* ---------- 1. 行程面板容器 ---------- */
+.itinerary-panel {
+  background: #FFFFFF;
+  border-radius: 18px;
+  overflow: hidden;
+}
+
+/* ---------- 2. 行程头部 ---------- */
+.itin-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  padding: 24px 24px 0;
+}
+
+.itin-header .itin-left {
+  flex: 1;
+}
+
+.itin-header .itin-title {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text-main);
+  margin: 0;
+}
+
+.itin-header .itin-subtitle {
+  font-size: 13px;
+  color: var(--text-sub);
+  margin-top: 4px;
+}
+
+.itin-header .itin-budget {
+  background: linear-gradient(135deg, #E0F2FE, #EDE9FE);
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--primary-dark);
+  text-align: right;
+  line-height: 1.5;
+}
+
+/* ---------- 3. 三维度信息条 ---------- */
+.itin-info-bar {
+  display: flex;
+  align-items: center;
+  padding: 14px 24px 16px;
+  background: linear-gradient(180deg, #FAFBFC 0%, #FFFFFF 100%);
+  border-bottom: 1px solid var(--border);
+  gap: 0;
+  flex-wrap: wrap;
+}
+
+.info-item {
+  font-size: 12.5px;
+  color: var(--text-sub);
+  padding: 6px 12px;
+  background: rgba(59, 130, 246, 0.06);
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.info-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+  margin: 0 4px;
+}
+
+/* 体力等级颜色 */
+.energy-easy { color: #059669; background: rgba(5, 150, 105, 0.08); }
+.energy-normal { color: #0891B2; background: rgba(8, 145, 178, 0.08); }
+.energy-hard { color: #D97706; background: rgba(217, 119, 6, 0.08); }
+.energy-exhaust { color: #DC2626; background: rgba(220, 38, 38, 0.08); }
+
+/* ---------- 4. 天卡片 ---------- */
+.day-cards {
+  padding: 0 24px 24px;
+}
+
+.day-card {
+  margin-bottom: 18px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  background: #FFFFFF;
+  transition: box-shadow 0.2s ease;
+}
+
+.day-card:hover {
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.06);
+}
+
+.day-card:last-child {
+  margin-bottom: 0;
+}
+
+.day-header {
+  background: linear-gradient(90deg, #F0F9FF, #FAF5FF);
+  padding: 12px 14px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-weight: 600;
+  font-size: 14px;
+  gap: 12px;
+}
+
+.day-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.day-header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.day-num {
+  color: var(--primary);
+  font-weight: 700;
+}
+
+.day-theme {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.day-spots {
+  font-size: 11px;
+  color: var(--text-muted);
+  background: rgba(0, 0, 0, 0.04);
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-weight: 500;
+}
+
+.day-stat {
+  font-size: 12px;
+  color: var(--text-sub);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.day-stat.energy-easy { color: #059669; }
+.day-stat.energy-normal { color: #0891B2; }
+.day-stat.energy-hard { color: #D97706; }
+.day-stat.energy-exhaust { color: #DC2626; }
+
+/* ---------- 5. 行程项 ---------- */
+.day-body {
+  padding: 8px 14px 4px;
+}
+
+.schedule-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 0;
+  font-size: 13px;
+  border-bottom: 1px dashed #F1F5F9;
+}
+
+.schedule-item:last-child {
+  border-bottom: none;
+}
+
+.schedule-item .time {
+  width: 48px;
+  color: var(--primary);
+  font-weight: 600;
+  flex-shrink: 0;
+  font-size: 12.5px;
+  padding-top: 2px;
+}
+
+.item-icon {
+  width: 24px;
+  text-align: center;
+  flex-shrink: 0;
+  font-size: 16px;
+  padding-top: 1px;
+}
+
+.activity {
+  flex: 1;
+  min-width: 0;
+}
+
+.activity-name {
+  font-weight: 500;
+  color: var(--text-main);
+  line-height: 1.4;
+}
+
+.activity-note {
+  color: var(--text-sub);
+  font-size: 12px;
+  margin-top: 2px;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 标签区 */
+.item-tags {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  align-items: flex-end;
+  flex-shrink: 0;
+}
+
+.tag {
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.tag-cost {
+  background: rgba(16, 185, 129, 0.1);
+  color: #059669;
+}
+
+.tag-time {
+  background: rgba(59, 130, 246, 0.1);
+  color: #3B82F6;
+}
+
+.tag-energy {
+  background: rgba(168, 85, 247, 0.1);
+  color: #9333EA;
+}
+
+.tag-energy.energy-easy { background: rgba(5, 150, 105, 0.1); color: #059669; }
+.tag-energy.energy-normal { background: rgba(8, 145, 178, 0.1); color: #0891B2; }
+.tag-energy.energy-hard { background: rgba(217, 119, 6, 0.1); color: #D97706; }
+.tag-energy.energy-exhaust { background: rgba(220, 38, 38, 0.1); color: #DC2626; }
+
+/* ---------- 6. 每日小计 ---------- */
+.day-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 0 8px;
+  margin-top: 4px;
+  border-top: 1px solid #E2E8F0;
+  background: linear-gradient(180deg, rgba(248, 250, 252, 0.5) 0%, transparent 100%);
+}
+
+.day-summary {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.day-summary-stat {
+  font-size: 12px;
+  color: var(--text-sub);
+  font-weight: 600;
+}
+
+/* ---------- 7. 空状态 ---------- */
+.empty-state {
+  padding: 60px 20px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 14px;
+}
+
+/* ---------- 8. 视图切换器 ---------- */
+.view-switcher {
+  padding: 14px 24px;
+  background: #FFFFFF;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.breadcrumb .crumb {
+  color: var(--text-sub);
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  font-weight: 500;
+}
+
+.breadcrumb .crumb.active {
+  background: linear-gradient(135deg, #E0F2FE, #EDE9FE);
+  color: var(--primary-dark);
+  font-weight: 600;
+}
+
+.summary-mini {
+  display: flex;
+  gap: 18px;
+  font-size: 12.5px;
+  color: var(--text-sub);
+}
+
+.summary-mini .mini-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.summary-mini .mini-item strong {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+/* ---------- 9. 响应式调整 ---------- */
+@media (max-width: 600px) {
+  .itin-header {
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px 16px 0;
+  }
+  
+  .itin-header .itin-budget {
+    align-self: flex-start;
+  }
+  
+  .itin-info-bar {
+    padding: 12px 16px;
+  }
+  
+  .day-header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  
+  .day-header-right {
+    flex-wrap: wrap;
+  }
+  
+  .schedule-item {
+    flex-wrap: wrap;
+  }
+  
+  .item-tags {
+    flex-direction: row;
+    width: 100%;
+    justify-content: flex-end;
+    margin-top: 4px;
+  }
+}

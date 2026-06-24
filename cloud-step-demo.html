@@ -1,0 +1,1067 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>云途 · AI 旅行规划师 Demo</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  :root {
+    --primary: #0EA5E9;
+    --primary-dark: #0369A1;
+    --accent: #F59E0B;
+    --success: #10B981;
+    --danger: #EF4444;
+    --dark: #0F172A;
+    --gray-1: #1E293B;
+    --gray-2: #475569;
+    --gray-3: #94A3B8;
+    --gray-4: #CBD5E1;
+    --light: #F8FAFC;
+    --border: #E2E8F0;
+    --gradient: linear-gradient(135deg, #0EA5E9 0%, #6366F1 50%, #A855F7 100%);
+    --gradient-soft: linear-gradient(135deg, #E0F2FE 0%, #EDE9FE 100%);
+  }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+    color: var(--dark);
+    background: var(--light);
+    line-height: 1.6;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* === Top bar === */
+  .topbar {
+    background: linear-gradient(90deg, #0F172A, #1E293B);
+    color: white;
+    padding: 14px 32px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    backdrop-filter: blur(10px);
+  }
+  .topbar .brand { display: flex; align-items: center; gap: 12px; }
+  .topbar .logo {
+    width: 36px; height: 36px;
+    background: var(--gradient);
+    border-radius: 10px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 20px;
+  }
+  .topbar h1 { font-size: 16px; font-weight: 700; letter-spacing: 0.02em; }
+  .topbar small { color: rgba(255,255,255,0.6); font-size: 12px; }
+  .live-dot { display: inline-flex; align-items: center; gap: 6px; color: #10B981; font-size: 12px; }
+  .live-dot::before { content: ''; width: 8px; height: 8px; background: #10B981; border-radius: 50%; box-shadow: 0 0 8px #10B981; animation: pulse 1.8s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+
+  /* === Destination picker === */
+  .picker {
+    padding: 20px 32px;
+    background: white;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+  }
+  .picker label { font-size: 13px; font-weight: 600; color: var(--gray-2); }
+  .chip {
+    padding: 8px 16px;
+    border-radius: 100px;
+    border: 1.5px solid var(--border);
+    background: white;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s;
+    color: var(--gray-2);
+  }
+  .chip:hover { border-color: var(--primary); color: var(--primary-dark); }
+  .chip.active {
+    background: var(--gradient);
+    color: white;
+    border-color: transparent;
+    box-shadow: 0 6px 20px rgba(14,165,233,0.25);
+  }
+
+  /* === Main layout === */
+  .main {
+    display: grid;
+    grid-template-columns: 1fr 1.2fr;
+    gap: 20px;
+    padding: 20px 32px;
+    max-width: 1600px;
+    margin: 0 auto;
+    min-height: calc(100vh - 120px);
+  }
+  @media (max-width: 960px) {
+    .main { grid-template-columns: 1fr; }
+  }
+
+  /* === Chat panel === */
+  .chat-panel {
+    background: white;
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 4px 20px rgba(15,23,42,0.04);
+  }
+  .chat-header {
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: var(--gradient-soft);
+  }
+  .chat-avatar {
+    width: 40px; height: 40px;
+    background: var(--gradient);
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 20px;
+    color: white;
+    flex-shrink: 0;
+  }
+  .chat-meta h3 { font-size: 15px; font-weight: 700; }
+  .chat-meta small { color: var(--success); font-size: 12px; }
+
+  .chat-body {
+    flex: 1;
+    padding: 20px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    max-height: 520px;
+  }
+  .msg { display: flex; max-width: 85%; animation: fadeIn 0.35s ease; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+  .msg.user { align-self: flex-end; }
+  .msg .bubble {
+    padding: 10px 14px;
+    border-radius: 14px;
+    font-size: 14px;
+    line-height: 1.6;
+  }
+  .msg.bot .bubble {
+    background: var(--light);
+    border: 1px solid var(--border);
+    color: var(--gray-1);
+    border-top-left-radius: 4px;
+  }
+  .msg.user .bubble {
+    background: var(--gradient);
+    color: white;
+    border-top-right-radius: 4px;
+    box-shadow: 0 4px 12px rgba(99,102,241,0.2);
+  }
+  .msg .bubble strong { color: inherit; }
+  .msg.bot .bubble strong { color: var(--primary-dark); }
+  .typing { display: inline-flex; gap: 4px; padding: 4px 0; }
+  .typing span {
+    width: 6px; height: 6px; background: var(--gray-3); border-radius: 50%;
+    animation: bounce 1.2s infinite;
+  }
+  .typing span:nth-child(2) { animation-delay: 0.15s; }
+  .typing span:nth-child(3) { animation-delay: 0.3s; }
+  @keyframes bounce { 0%, 60%, 100% { transform: translateY(0); opacity: 0.4; } 30% { transform: translateY(-4px); opacity: 1; } }
+
+  /* Quick actions */
+  .quick-actions {
+    padding: 10px 16px;
+    background: var(--light);
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .quick-btn {
+    padding: 6px 12px;
+    background: white;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 12px;
+    cursor: pointer;
+    color: var(--gray-2);
+    transition: all 0.15s;
+  }
+  .quick-btn:hover {
+    border-color: var(--primary);
+    color: var(--primary-dark);
+    background: #F0F9FF;
+  }
+
+  .chat-input-wrap {
+    padding: 14px;
+    border-top: 1px solid var(--border);
+    background: white;
+  }
+  .chat-input {
+    display: flex;
+    gap: 10px;
+    padding: 10px 12px;
+    background: var(--light);
+    border: 1.5px solid var(--border);
+    border-radius: 12px;
+    transition: all 0.2s;
+  }
+  .chat-input:focus-within {
+    border-color: var(--primary);
+    background: white;
+    box-shadow: 0 0 0 4px rgba(14,165,233,0.08);
+  }
+  .chat-input textarea {
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    font-size: 14px;
+    font-family: inherit;
+    resize: none;
+    color: var(--dark);
+    line-height: 1.5;
+    min-height: 22px;
+    max-height: 100px;
+  }
+  .chat-input textarea::placeholder { color: var(--gray-3); }
+  .send-btn {
+    background: var(--gradient);
+    color: white;
+    border: none;
+    padding: 8px 16px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: transform 0.15s;
+    align-self: center;
+  }
+  .send-btn:hover { transform: translateY(-1px); }
+  .send-btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+
+  /* === Itinerary panel === */
+  .itinerary-panel {
+    background: white;
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    overflow: hidden;
+    box-shadow: 0 4px 20px rgba(15,23,42,0.04);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .itin-summary {
+    padding: 20px 24px;
+    background: linear-gradient(135deg, #0F172A, #1E293B);
+    color: white;
+    display: grid;
+    grid-template-columns: 1.4fr 1fr 1fr 1fr;
+    gap: 20px;
+    align-items: center;
+  }
+  .itin-title-block .label {
+    font-size: 11px;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: #38BDF8;
+    margin-bottom: 4px;
+  }
+  .itin-title-block h2 { font-size: 20px; font-weight: 700; margin-bottom: 4px; }
+  .itin-title-block small { color: rgba(255,255,255,0.6); font-size: 12px; }
+
+  .stat { text-align: center; }
+  .stat .num { font-size: 22px; font-weight: 700; }
+  .stat .num .unit { font-size: 12px; color: rgba(255,255,255,0.6); font-weight: 400; margin-left: 2px; }
+  .stat .lbl { font-size: 11px; color: rgba(255,255,255,0.6); letter-spacing: 0.05em; margin-top: 2px; }
+
+  /* Progress bars */
+  .progress-wrap { padding: 16px 24px; background: var(--light); border-bottom: 1px solid var(--border); display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .progress-box .p-label { display: flex; justify-content: space-between; font-size: 12px; color: var(--gray-2); margin-bottom: 6px; font-weight: 500; }
+  .progress-box .p-label span:last-child { font-weight: 700; color: var(--dark); }
+  .progress-bar { height: 8px; background: var(--border); border-radius: 100px; overflow: hidden; }
+  .progress-bar .fill { height: 100%; border-radius: 100px; transition: width 0.6s cubic-bezier(0.4, 0, 0.2, 1); }
+  .budget .fill { background: linear-gradient(90deg, #10B981, #34D399); }
+  .budget.over .fill { background: linear-gradient(90deg, #EF4444, #F97316); }
+  .energy .fill { background: linear-gradient(90deg, #0EA5E9, #6366F1); }
+  .energy.high .fill { background: linear-gradient(90deg, #F59E0B, #EF4444); }
+
+  /* Days */
+  .days-list { padding: 20px 24px; overflow-y: auto; flex: 1; max-height: 600px; }
+  .day-card {
+    margin-bottom: 18px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    overflow: hidden;
+    transition: all 0.3s;
+    animation: slideIn 0.4s ease;
+  }
+  @keyframes slideIn { from { opacity: 0; transform: translateX(10px); } to { opacity: 1; transform: translateX(0); } }
+  .day-card.highlight { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(14,165,233,0.1); }
+  .day-header {
+    background: linear-gradient(90deg, #F0F9FF, #FAF5FF);
+    padding: 12px 18px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-weight: 600;
+    font-size: 14px;
+  }
+  .day-header .day-num { color: var(--primary); font-weight: 800; margin-right: 6px; }
+  .day-header .day-meta { font-size: 12px; color: var(--gray-3); font-weight: 500; }
+  .day-body { padding: 12px 18px; background: white; }
+  .schedule-item {
+    display: flex;
+    gap: 14px;
+    padding: 10px 0;
+    border-bottom: 1px dashed var(--border);
+    align-items: flex-start;
+    font-size: 13.5px;
+    animation: fadeIn 0.3s ease;
+  }
+  .schedule-item:last-child { border-bottom: none; }
+  .time {
+    width: 56px;
+    color: var(--primary);
+    font-weight: 700;
+    flex-shrink: 0;
+    padding-top: 1px;
+    font-size: 12.5px;
+  }
+  .activity { flex: 1; }
+  .activity-name { font-weight: 600; color: var(--dark); }
+  .activity-note { color: var(--gray-2); font-size: 12px; margin-top: 2px; }
+  .activity-tag {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    margin-left: 6px;
+    font-weight: 500;
+  }
+  .tag-new { background: #DCFCE7; color: #15803D; }
+  .tag-swap { background: #FEF3C7; color: #92400E; }
+  .tag-indoor { background: #E0F2FE; color: #075985; }
+  .tag-rest { background: #F3E8FF; color: #6B21A8; }
+
+  .alert-box {
+    background: #FEF3C7;
+    border-left: 3px solid var(--accent);
+    padding: 10px 12px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    color: #92400E;
+    margin-top: 10px;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .alert-box .emoji { font-size: 15px; }
+  .alert-box.info { background: #E0F2FE; border-left-color: var(--primary); color: #075985; }
+
+  /* Footer note */
+  .demo-footer {
+    text-align: center;
+    padding: 12px;
+    font-size: 11px;
+    color: var(--gray-3);
+    background: var(--light);
+    border-top: 1px solid var(--border);
+  }
+
+  /* Scrollbar */
+  .chat-body::-webkit-scrollbar, .days-list::-webkit-scrollbar { width: 6px; }
+  .chat-body::-webkit-scrollbar-thumb, .days-list::-webkit-scrollbar-thumb { background: var(--gray-4); border-radius: 3px; }
+</style>
+</head>
+<body>
+
+<!-- Top bar -->
+<div class="topbar">
+  <div class="brand">
+    <div class="logo">🧭</div>
+    <div>
+      <h1>云途 · AI 旅行规划师 <small style="color:#94A3B8;font-weight:500;">| 初赛 Demo</small></h1>
+      <small>Cloud-Step Travel Copilot · 随你而变，自适应调整的全程旅行智能体</small>
+    </div>
+  </div>
+  <div class="live-dot">正在为你规划</div>
+</div>
+
+<!-- Destination picker -->
+<div class="picker">
+  <label>🎯 预设行程：</label>
+  <button class="chip active" data-dest="qd">青岛-威海 5 日亲子 · ¥1.4w</button>
+  <button class="chip" data-dest="cd">成都慢生活 4 日 · ¥1.0w</button>
+  <button class="chip" data-dest="lj">丽江-大理文艺 6 日 · ¥1.8w</button>
+</div>
+
+<!-- Main -->
+<div class="main">
+  <!-- CHAT -->
+  <div class="chat-panel">
+    <div class="chat-header">
+      <div class="chat-avatar">🧭</div>
+      <div class="chat-meta">
+        <h3>云途 · 旅行助手</h3>
+        <small>● 在线 · 已为 <span id="userCount">3,241</span> 位用户规划行程</small>
+      </div>
+    </div>
+    <div class="chat-body" id="chatBody"></div>
+    <div class="quick-actions" id="quickActions"></div>
+    <div class="chat-input-wrap">
+      <div class="chat-input">
+        <textarea id="chatInput" placeholder="告诉云途你的需求或反馈…（例如：孩子累了，少跑一个点）"></textarea>
+        <button class="send-btn" id="sendBtn">发送</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ITINERARY -->
+  <div class="itinerary-panel">
+    <div class="itin-summary" id="itinSummary"></div>
+    <div class="progress-wrap">
+      <div class="progress-box budget" id="budgetBox">
+        <div class="p-label"><span>💰 预算</span><span id="budgetText">¥0 / ¥0</span></div>
+        <div class="progress-bar"><div class="fill" id="budgetFill"></div></div>
+      </div>
+      <div class="progress-box energy" id="energyBox">
+        <div class="p-label"><span>⚡ 体力指数</span><span id="energyText">适中</span></div>
+        <div class="progress-bar"><div class="fill" id="energyFill"></div></div>
+      </div>
+    </div>
+    <div class="days-list" id="daysList"></div>
+    <div class="demo-footer">💡 Demo 中的 AI 响应为本地规则模拟，真实产品将接入云端大模型 + 多源工具（地图 / 天气 / POI / 点评）</div>
+  </div>
+</div>
+
+<script>
+/* ===========================================================
+   DATA: 三套目的地模板
+   每个模板包含：概要、行程、预算、备选项
+   =========================================================== */
+const DESTINATIONS = {
+  qd: {
+    meta: {
+      title: '青岛-威海 5 日亲子游',
+      subtitle: '4 人 · 爸妈 + 6 岁女儿 · 2026.07.18 – 07.22',
+      totalBudget: 14200,
+      usedBudget: 3800,
+      energy: 60,
+      energyLabel: '适中（友好）'
+    },
+    days: [
+      {
+        day: 'Day 1', theme: '抵达 · 老城漫步',
+        meta: '🚶 步行 6.2 km',
+        items: [
+          { time: '14:00', name: '抵青 · 青岛站', note: '地铁 3 号线至酒店' },
+          { time: '16:00', name: '劈柴院 · 老街', note: '本地小吃 + 老建筑' },
+          { time: '19:00', name: '栈桥夜步', note: '看灯光 + 海风' }
+        ]
+      },
+      {
+        day: 'Day 2', theme: '海边亲子日',
+        meta: '🚗 打车 30 min',
+        items: [
+          { time: '09:30', name: '金沙滩', note: '孩子玩沙 + 海浴 2h' },
+          { time: '14:00', name: '酒店午休', note: '避开正午暴晒' },
+          { time: '17:00', name: '八大关', note: '万国建筑 + 落日' }
+        ],
+        alerts: [{ type: 'info', text: '⚠️ 明日有小雨，海上活动已自动准备室内备选' }]
+      },
+      {
+        day: 'Day 3', theme: '威海 · 移步',
+        meta: '✓ 体力友好',
+        items: [
+          { time: '10:00', name: '高铁至威海', note: 'G1234 · 1h28m' },
+          { time: '14:00', name: '华夏城', note: '海岛主题 + 表演' },
+          { time: '19:00', name: '渔家傲 · 本地老店', note: '海鲜大排档 · 人均 ¥120' }
+        ]
+      },
+      {
+        day: 'Day 4', theme: '威海深度',
+        meta: '🌊 海景日',
+        items: [
+          { time: '09:00', name: '海上观光游船', note: '约 1.5h' },
+          { time: '13:00', name: '刘公岛', note: '历史讲解，孩子可玩 2h' },
+          { time: '18:00', name: '威海公园晚餐', note: '本地菜 · 家庭餐厅' }
+        ]
+      },
+      {
+        day: 'Day 5', theme: '返程',
+        meta: '🚄 返青',
+        items: [
+          { time: '10:00', name: '那香海 · 晨游', note: '人少、海景纯净' },
+          { time: '14:00', name: '高铁返青岛', note: 'G4321 · 1h25m' },
+          { time: '18:30', name: '抵达 · 温馨的家', note: '自动整理花费 & 照片' }
+        ]
+      }
+    ]
+  },
+
+  cd: {
+    meta: {
+      title: '成都慢生活 4 日游',
+      subtitle: '2 人 · 年轻情侣 · 2026.08.02 – 08.05',
+      totalBudget: 10000,
+      usedBudget: 2800,
+      energy: 45,
+      energyLabel: '松弛（慢生活）'
+    },
+    days: [
+      {
+        day: 'Day 1', theme: '抵达 · 老街吃逛',
+        meta: '🚶 步行 5.5 km',
+        items: [
+          { time: '15:00', name: '抵蓉 · 春熙路酒店', note: '地铁 2 号线' },
+          { time: '17:00', name: '宽窄巷子', note: '老成都茶馆 + 盖碗茶' },
+          { time: '19:30', name: '蜀大侠火锅', note: '本地人常去 · 微辣' }
+        ]
+      },
+      {
+        day: 'Day 2', theme: '熊猫基地 + 文艺',
+        meta: '🚕 打车 25 min',
+        items: [
+          { time: '08:00', name: '大熊猫繁育研究基地', note: '越早越活跃' },
+          { time: '14:00', name: '东郊记忆', note: '工业风文艺园区' },
+          { time: '18:00', name: '玉林小酒馆', note: '文艺青年打卡' }
+        ]
+      },
+      {
+        day: 'Day 3', theme: '青城山一日',
+        meta: '🚌 高铁 40 min',
+        items: [
+          { time: '08:30', name: '青城山', note: '道观 + 登山 · 前山' },
+          { time: '14:00', name: '都江堰', note: '千年水利工程' },
+          { time: '19:00', name: '返回成都', note: '夜间自由活动' }
+        ]
+      },
+      {
+        day: 'Day 4', theme: '返程',
+        meta: '✈️ 上午',
+        items: [
+          { time: '09:00', name: '锦里古街', note: '小吃 + 伴手礼' },
+          { time: '13:00', name: '机场返程', note: '自动生成"成都慢生活"手账' }
+        ]
+      }
+    ]
+  },
+
+  lj: {
+    meta: {
+      title: '丽江-大理文艺 6 日游',
+      subtitle: '2 人 · 闺蜜出行 · 2026.09.10 – 09.15',
+      totalBudget: 18000,
+      usedBudget: 5200,
+      energy: 55,
+      energyLabel: '文艺慢节奏'
+    },
+    days: [
+      {
+        day: 'Day 1', theme: '抵达丽江 · 古城夜',
+        meta: '✈️ 三义机场',
+        items: [
+          { time: '17:00', name: '抵达丽江', note: '机场大巴至古城' },
+          { time: '19:00', name: '丽江古城夜逛', note: '酒吧街 + 四方街' },
+          { time: '21:00', name: '纳西风味晚餐', note: '腊排骨火锅' }
+        ]
+      },
+      {
+        day: 'Day 2', theme: '玉龙雪山',
+        meta: '🚌 包车',
+        items: [
+          { time: '07:00', name: '玉龙雪山', note: '冰川公园 + 蓝月谷' },
+          { time: '14:00', name: '印象丽江', note: '露天实景演出' },
+          { time: '19:00', name: '束河古镇', note: '比大研更安静' }
+        ]
+      },
+      {
+        day: 'Day 3', theme: '前往大理',
+        meta: '🚄 动车 2h',
+        items: [
+          { time: '10:00', name: '动车至大理', note: '沿途风景' },
+          { time: '15:00', name: '大理古城', note: '洋人街 + 五华楼' },
+          { time: '19:00', name: '洱海边日落', note: '才村码头' }
+        ]
+      },
+      {
+        day: 'Day 4', theme: '洱海骑行日',
+        meta: '🚴 骑行 25 km',
+        items: [
+          { time: '09:00', name: '环洱海骑行', note: '才村 → 双廊' },
+          { time: '13:00', name: '双廊午餐', note: '白族风味' },
+          { time: '17:00', name: '喜洲古镇', note: '白族建筑 + 稻田' }
+        ]
+      },
+      {
+        day: 'Day 5', theme: '苍山 + 文化',
+        meta: '🚡 索道',
+        items: [
+          { time: '09:00', name: '苍山索道', note: '感通索道上山' },
+          { time: '14:00', name: '崇圣寺三塔', note: '大理地标' },
+          { time: '19:00', name: '人民路夜市', note: '文艺小店 + 本地小吃' }
+        ]
+      },
+      {
+        day: 'Day 6', theme: '返程',
+        meta: '✈️ 下午',
+        items: [
+          { time: '10:00', name: '龙龛码头看晨景', note: '洱海最清净的一段' },
+          { time: '14:00', name: '机场返程', note: '自动整理文艺手账' }
+        ]
+      }
+    ]
+  }
+};
+
+/* ===========================================================
+   STATE
+   =========================================================== */
+let state = {
+  currentDest: 'qd',
+  itinerary: null,
+  history: [],  // 可回溯
+  chatHistory: []
+};
+
+/* ===========================================================
+   核心：行程操作函数（模拟 AI 重排）
+   =========================================================== */
+
+// 深拷贝
+function clone(obj) { return JSON.parse(JSON.stringify(obj)); }
+
+function loadItinerary(dest) {
+  state.currentDest = dest;
+  state.itinerary = clone(DESTINATIONS[dest]);
+  state.history = [clone(state.itinerary)];
+}
+
+// 渲染
+function render() {
+  const m = state.itinerary.meta;
+  document.getElementById('itinSummary').innerHTML = `
+    <div class="itin-title-block">
+      <div class="label">CURRENT PLAN</div>
+      <h2>${m.title}</h2>
+      <small>${m.subtitle}</small>
+    </div>
+    <div class="stat"><div class="num">${state.itinerary.days.length}<span class="unit">天</span></div><div class="lbl">行程天数</div></div>
+    <div class="stat"><div class="num">${countActivities()}<span class="unit">项</span></div><div class="lbl">活动</div></div>
+    <div class="stat"><div class="num">¥${(m.totalBudget/1000).toFixed(1)}<span class="unit">k</span></div><div class="lbl">总预算</div></div>
+  `;
+
+  // 预算进度
+  const budgetPct = Math.min(100, (m.usedBudget / m.totalBudget) * 100);
+  const box = document.getElementById('budgetBox');
+  box.classList.toggle('over', budgetPct > 100);
+  document.getElementById('budgetFill').style.width = budgetPct + '%';
+  document.getElementById('budgetText').textContent = `¥${m.usedBudget.toLocaleString()} / ¥${m.totalBudget.toLocaleString()}（${budgetPct.toFixed(0)}%）`;
+
+  // 体力进度
+  const energyBox = document.getElementById('energyBox');
+  energyBox.classList.toggle('high', m.energy >= 80);
+  document.getElementById('energyFill').style.width = m.energy + '%';
+  document.getElementById('energyText').textContent = m.energyLabel;
+
+  // 天数列表
+  const daysList = document.getElementById('daysList');
+  daysList.innerHTML = state.itinerary.days.map((day, idx) => `
+    <div class="day-card" data-day="${idx}">
+      <div class="day-header">
+        <span><span class="day-num">${day.day}</span>${day.theme}</span>
+        <span class="day-meta">${day.meta}</span>
+      </div>
+      <div class="day-body">
+        ${day.items.map(it => `
+          <div class="schedule-item">
+            <div class="time">${it.time}</div>
+            <div class="activity">
+              <div class="activity-name">${it.name}${it.tag ? `<span class="activity-tag ${it.tag}">${it.tagText}</span>` : ''}</div>
+              ${it.note ? `<div class="activity-note">${it.note}</div>` : ''}
+            </div>
+          </div>
+        `).join('')}
+        ${(day.alerts || []).map(a => `<div class="alert-box ${a.type === 'info' ? 'info' : ''}"><span class="emoji">${a.type === 'info' ? 'ℹ️' : '⚠️'}</span><div>${a.text}</div></div>`).join('')}
+      </div>
+    </div>
+  `).join('');
+}
+
+function countActivities() {
+  return state.itinerary.days.reduce((sum, d) => sum + d.items.length, 0);
+}
+
+/* ===========================================================
+   "AI" 规则：识别用户意图并修改行程
+   =========================================================== */
+function processUserInput(text) {
+  const actions = [];
+  let reply = '';
+
+  // 1) 减少景点 / 体力友好
+  if (/(累|少.*景点|减.*点|不要太累|轻松|体力|孩子|休息|午休|睡)/.test(text)) {
+    const result = reduceLoad();
+    actions.push(...result.actions);
+    reply += result.reply;
+  }
+
+  // 2) 下雨 / 室外改室内
+  if (/(下雨|雨|室外|太热|暴晒|晒)/.test(text)) {
+    const result = handleRain();
+    actions.push(...result.actions);
+    reply += (reply ? '<br><br>' : '') + result.reply;
+  }
+
+  // 3) 换餐厅（不要网红店）
+  if (/(海鲜|餐厅|饭|吃|海鲜|网红|本地|老店)/.test(text)) {
+    const result = swapFood(text);
+    actions.push(...result.actions);
+    reply += (reply ? '<br><br>' : '') + result.reply;
+  }
+
+  // 4) 增加预算 / 放宽预算
+  if (/(加预算|预算|钱|增加预算|花多点|提高预算)/.test(text)) {
+    state.itinerary.meta.totalBudget += 2000;
+    state.itinerary.meta.usedBudget += 500;
+    actions.push({ type: 'budget', text: '+¥2,000 总预算' });
+    reply += (reply ? '<br><br>' : '') + '💰 <strong>预算已上调</strong>：总预算 +¥2,000，已用 +¥500（多订一晚更好的酒店 / 升级交通）。';
+  }
+
+  // 5) 多加一天 / 延长行程
+  if (/(加一天|多待一天|多玩.*天|延长|再玩)/.test(text)) {
+    const result = addFreeDay();
+    actions.push(...result.actions);
+    reply += (reply ? '<br><br>' : '') + result.reply;
+  }
+
+  // 6) 删除某个特定景点
+  if (/(把.*(信号山|海上观光|大熊猫|青城山|玉龙雪山|洱海|苍山)).*?(去掉|删掉|删|取消|不要)/.test(text)) {
+    const match = text.match(/(信号山|海上观光|大熊猫|青城山|玉龙雪山|洱海|苍山)/);
+    if (match) {
+      const result = removeActivity(match[1]);
+      actions.push(...result.actions);
+      reply += (reply ? '<br><br>' : '') + result.reply;
+    }
+  }
+
+  // 如果无规则命中 → 默认回复
+  if (actions.length === 0) {
+    reply = `好的，已收到你的反馈。<br>你可以试着用下面的方式让我更准确理解：<br>· "孩子累了，少跑一个点"<br>· "突然下雨了，户外改室内"<br>· "海鲜不要网红店，换本地老店"`;
+  }
+
+  return { reply, actions };
+}
+
+/* —— 减少体力：把 Day 2/3 中的一个活动替换为午休/休息 —— */
+function reduceLoad() {
+  const actions = [];
+  let removed = null;
+
+  for (let i = 0; i < state.itinerary.days.length; i++) {
+    const day = state.itinerary.days[i];
+    // 找到一个"较大"的活动替换为休息
+    const idx = day.items.findIndex(it =>
+      /(八大关|华夏城|刘公岛|东郊记忆|青城山|都江堰|玉龙雪山|苍山|环洱海)/.test(it.name)
+    );
+    if (idx >= 0) {
+      removed = day.items[idx].name;
+      day.items[idx] = {
+        time: day.items[idx].time,
+        name: '酒店午休 / 自由慢时光',
+        note: '为照顾家人体力，已替换原景点',
+        tag: 'tag-rest',
+        tagText: '体力友好'
+      };
+      actions.push({ type: 'swap', text: `${day.day} ${removed} → 午休` });
+      state.itinerary.meta.energy = Math.max(20, state.itinerary.meta.energy - 15);
+      state.itinerary.meta.energyLabel = '轻松（体力友好）';
+      break;
+    }
+  }
+
+  if (!removed) {
+    return { actions: [], reply: '✅ 当前行程已很轻松，无需再调整。' };
+  }
+
+  return {
+    actions,
+    reply: `🟢 已把<strong>${removed}</strong>替换为"酒店午休 / 自由慢时光"，为家人保留体力。<br>⚠️ 整体行程的体力指数已从 <strong>较高</strong> 调整为 <strong>轻松（体力友好）</strong>。`
+  };
+}
+
+/* —— 下雨：把 Day 4 的"海上观光"替换为室内 —— */
+function handleRain() {
+  const actions = [];
+  let swapped = null;
+
+  for (let i = 0; i < state.itinerary.days.length; i++) {
+    const day = state.itinerary.days[i];
+    const idx = day.items.findIndex(it => /(海上观光|金沙滩|海浴|环洱海|玉龙雪山|苍山索道|青城山)/.test(it.name));
+    if (idx >= 0) {
+      swapped = day.items[idx].name;
+      // 根据目的地换不同的室内备选
+      const alt = getIndoorAlternative();
+      day.items[idx] = {
+        time: day.items[idx].time,
+        name: alt.name,
+        note: alt.note + '（原计划：' + swapped + '）',
+        tag: 'tag-indoor',
+        tagText: '下雨替换'
+      };
+      // 在 day 2 加一个 alert
+      if (!day.alerts) day.alerts = [];
+      day.alerts.push({ type: '', text: `🌧️ ${swapped} 因雨改为「${alt.name}」，海景补回至行程最后一天上午` });
+      actions.push({ type: 'swap', text: `${day.day} ${swapped} → ${alt.name}` });
+      break;
+    }
+  }
+
+  if (!swapped) {
+    return { actions: [], reply: '✅ 当前行程以室内为主，雨天影响较小。' };
+  }
+
+  return {
+    actions,
+    reply: `🌧️ 已感知明日有雨，把<strong>${swapped}</strong>自动调整为<strong>室内备选</strong>，海景体验已补回至行程最后一天上午。`
+  };
+}
+
+function getIndoorAlternative() {
+  const map = {
+    qd: { name: '青岛海底世界', note: '孩子喜欢 · 大型水族馆' },
+    cd: { name: '成都博物馆 + 宽窄巷子', note: '文物 + 民俗 + 室内慢逛' },
+    lj: { name: '大理博物馆 + 洋人街', note: '白族文化 + 室内小店' }
+  };
+  return map[state.currentDest];
+}
+
+/* —— 换餐厅 —— */
+function swapFood(text) {
+  const actions = [];
+  let swapped = null;
+  for (let i = 0; i < state.itinerary.days.length; i++) {
+    const day = state.itinerary.days[i];
+    const idx = day.items.findIndex(it =>
+      /(渔家傲|蜀大侠|纳西风味|火锅|海鲜|酒吧|大排档|双廊午餐)/.test(it.name)
+    );
+    if (idx >= 0 && !day.items[idx]._swapped) {
+      swapped = day.items[idx].name;
+      const alt = getFoodAlternative();
+      day.items[idx].name = alt.name;
+      day.items[idx].note = alt.note;
+      day.items[idx].tag = 'tag-swap';
+      day.items[idx].tagText = '换本地老店';
+      day.items[idx]._swapped = true;
+      actions.push({ type: 'swap', text: `${day.day} ${swapped} → ${alt.name}` });
+      break;
+    }
+  }
+
+  if (!swapped) {
+    return { actions: [], reply: '✅ 餐厅均已为本地老店，无需再换。' };
+  }
+  return {
+    actions,
+    reply: `🍽️ 已把<strong>${swapped}</strong>替换为「<strong>${getFoodAlternative().name}</strong>」——点评 4.8/5.0，本地人常去，更地道的风味体验。`
+  };
+}
+
+function getFoodAlternative() {
+  const map = {
+    qd: { name: '开海红岛海鲜虾水饺（青岛旗舰店）', note: '本地连锁 · 人均 ¥110 · 新鲜海鲜' },
+    cd: { name: '明婷小馆（苍蝇馆子鼻祖）', note: '本地菜 · 人均 ¥70 · 口碑好' },
+    lj: { name: '大理人家 · 白族土菜', note: '本地人家常菜 · 人均 ¥80' }
+  };
+  return map[state.currentDest];
+}
+
+/* —— 加自由日 —— */
+function addFreeDay() {
+  const newDay = {
+    day: 'Day ' + (state.itinerary.days.length + 1),
+    theme: '自由日 · 自选节奏',
+    meta: '🎒 自选节奏',
+    items: [
+      { time: '09:00', name: '睡到自然醒 + 慢早餐', note: '咖啡 / 本地早茶' },
+      { time: '13:00', name: '市区自由活动', note: '逛街 / 购物 / 休息' },
+      { time: '18:00', name: '告别晚餐', note: '本地菜 · 家庭餐厅' }
+    ]
+  };
+  state.itinerary.days.push(newDay);
+  state.itinerary.meta.totalBudget += 1500;
+  state.itinerary.meta.usedBudget += 400;
+  return {
+    actions: [{ type: 'add', text: '+ 1 天自由日' }],
+    reply: `📅 已为你追加<strong>1 天自由日</strong>（Day ${state.itinerary.days.length}），可根据当天情况自由安排。预算 +¥1,500。`
+  };
+}
+
+/* —— 删除某个景点 —— */
+function removeActivity(name) {
+  const actions = [];
+  let removed = null;
+  for (let i = 0; i < state.itinerary.days.length; i++) {
+    const day = state.itinerary.days[i];
+    const idx = day.items.findIndex(it => it.name.includes(name));
+    if (idx >= 0) {
+      removed = day.items[idx].name;
+      day.items.splice(idx, 1);
+      state.itinerary.meta.energy = Math.max(15, state.itinerary.meta.energy - 10);
+      state.itinerary.meta.usedBudget = Math.max(0, state.itinerary.meta.usedBudget - 200);
+      actions.push({ type: 'remove', text: `${day.day} ${removed} 已删除` });
+      break;
+    }
+  }
+  if (!removed) return { actions: [], reply: '行程中未找到对应景点。' };
+  return {
+    actions,
+    reply: `✂️ 已从行程中删除<strong>${removed}</strong>，体力指数下降，预算节省约 ¥200。`
+  };
+}
+
+/* ===========================================================
+   Chat UI
+   =========================================================== */
+function addMsg(role, html, isTyping = false) {
+  const body = document.getElementById('chatBody');
+  const msg = document.createElement('div');
+  msg.className = 'msg ' + role;
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  if (isTyping) {
+    bubble.innerHTML = '<div class="typing"><span></span><span></span><span></span></div>';
+  } else {
+    bubble.innerHTML = html;
+  }
+  msg.appendChild(bubble);
+  body.appendChild(msg);
+  body.scrollTop = body.scrollHeight;
+  return msg;
+}
+
+function showTypingThen(ms, html) {
+  const typingEl = addMsg('bot', '', true);
+  setTimeout(() => {
+    typingEl.querySelector('.bubble').innerHTML = html;
+  }, ms);
+}
+
+function sendUser(text) {
+  if (!text.trim()) return;
+  addMsg('user', escapeHtml(text));
+  document.getElementById('chatInput').value = '';
+
+  // "正在思考"
+  showTypingThen(900, () => {});
+
+  setTimeout(() => {
+    // 删除 typing 元素
+    const body = document.getElementById('chatBody');
+    const last = body.lastChild;
+    if (last && last.querySelector('.typing')) last.remove();
+
+    const result = processUserInput(text);
+    addMsg('bot', result.reply);
+
+    // 若有实际行程变更 → 重新渲染 + 高亮
+    if (result.actions && result.actions.length > 0) {
+      render();
+      // 1 秒后取消高亮
+      setTimeout(() => {
+        document.querySelectorAll('.day-card').forEach(c => c.classList.remove('highlight'));
+      }, 2500);
+    }
+  }, 1200);
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+
+/* ===========================================================
+   Quick actions (8 个演示按钮)
+   =========================================================== */
+const QUICK_ACTIONS = [
+  '孩子累了，少跑一个景点',
+  '海鲜不要网红店，换本地老店',
+  '突然下雨了，室外改室内',
+  '加一天自由日',
+  '预算上调 ¥2000',
+  '把八大关删掉，时间留给劈柴院',
+  '整体更轻松一些',
+  '晚餐想吃本地小馆'
+];
+
+function renderQuickActions() {
+  const wrap = document.getElementById('quickActions');
+  wrap.innerHTML = '<label style="font-size:12px;color:var(--gray-3);font-weight:500;width:100%;margin-bottom:2px;">💡 试试下面的快捷反馈（演示用）：</label>' +
+    QUICK_ACTIONS.map(a => `<button class="quick-btn">${a}</button>`).join('');
+  wrap.querySelectorAll('.quick-btn').forEach(btn => {
+    btn.addEventListener('click', () => sendUser(btn.textContent));
+  });
+}
+
+/* ===========================================================
+   初始化
+   =========================================================== */
+function init(dest) {
+  loadItinerary(dest);
+  render();
+  renderQuickActions();
+
+  // 清空对话 + 初始 2 条 welcome
+  document.getElementById('chatBody').innerHTML = '';
+  addMsg('bot', `你好！我是<strong>云途</strong>，你的 AI 旅行规划师。<br>当前已为你生成「<strong>${state.itinerary.meta.title}</strong>」的完整行程，你可以在右侧查看。<br><br>你可以用自然语言告诉我任何调整需求，比如：<br>· "孩子累了，少跑一个点"<br>· "突然下雨了"<br>· "海鲜不要网红店"`);
+  setTimeout(() => {
+    addMsg('bot', `💡 你还可以点击顶部切换 <strong>成都 / 丽江-大理</strong> 等不同目的地模板，或直接输入自己的反馈让我重新规划。`);
+  }, 600);
+}
+
+/* 切换目的地 */
+document.querySelectorAll('.chip').forEach(chip => {
+  chip.addEventListener('click', () => {
+    document.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+    chip.classList.add('active');
+    init(chip.dataset.dest);
+  });
+});
+
+/* 发送按钮 */
+document.getElementById('sendBtn').addEventListener('click', () => {
+  const val = document.getElementById('chatInput').value;
+  sendUser(val);
+});
+
+/* 回车发送（Shift+Enter 换行） */
+document.getElementById('chatInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    document.getElementById('sendBtn').click();
+  }
+});
+
+/* 随机增长用户数以增加"真实感" */
+setInterval(() => {
+  const el = document.getElementById('userCount');
+  if (el) {
+    const n = parseInt(el.textContent.replace(/,/g, '')) + Math.floor(Math.random() * 3);
+    el.textContent = n.toLocaleString();
+  }
+}, 8000);
+
+/* 启动 */
+init('qd');
+</script>
+</body>
+</html>

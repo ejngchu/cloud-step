@@ -1,0 +1,244 @@
+/* ============================================================
+   云途 · 地图相关样式
+   包含：图例、信息条、标记、路线
+   ============================================================ */
+
+/* ---------- 1. 地图图例 ---------- */
+.map-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 10px 16px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+
+.map-legend .legend-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-sub);
+  margin-right: 4px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.map-legend .legend-title::before {
+  content: "📋";
+  font-size: 12px;
+}
+
+.map-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-sub);
+  padding: 4px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  transition: all var(--fast) var(--ease);
+  cursor: default;
+  white-space: nowrap;
+}
+
+.map-legend-item:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary-dark);
+}
+
+.map-legend-item .li-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.8);
+}
+
+.map-legend-item.li-scenic    .li-dot { background: #6366F1; }
+.map-legend-item.li-food      .li-dot { background: #F59E0B; }
+.map-legend-item.li-rest      .li-dot { background: #A855F7; }
+.map-legend-item.li-transport .li-dot { background: #10B981; }
+.map-legend-item.li-hotel     .li-dot { background: #EF4444; }
+.map-legend-item.li-shopping  .li-dot { background: #EC4899; }
+.map-legend-item.li-route     .li-dot { background: var(--primary); border-radius: 2px; width: 16px; height: 4px; }
+.map-legend-item.li-start     .li-dot { background: var(--success); box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.35); }
+
+/* ---------- 2. 地图信息条 ---------- */
+.map-info-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 16px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--text-sub);
+}
+
+.map-info-bar .mib-group {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.map-info-bar .mib-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.map-info-bar .mib-item .mib-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--gradient-soft);
+  color: var(--primary-dark);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.map-info-bar .mib-item .mib-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.map-info-bar .mib-item .mib-value {
+  font-size: 13px;
+  color: var(--text-main);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.map-info-bar .mib-item.mib-unit .mib-value::after {
+  content: " km";
+  color: var(--text-sub);
+  font-weight: 500;
+}
+
+/* ---------- 3. Canvas 上标记样式（HTML 标签层） ---------- */
+.map-marker-label {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  padding: 4px 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 11.5px;
+  color: var(--text-main);
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: all var(--fast) var(--ease);
+  z-index: 2;
+}
+
+.map-marker-label::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -5px;
+  transform: translateX(-50%);
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-top: 5px solid var(--bg-card);
+  filter: drop-shadow(0 1px 0 var(--border));
+}
+
+.map-marker-label:hover {
+  transform: translate(-50%, -100%) translateY(-2px);
+  border-color: var(--primary);
+  box-shadow: var(--shadow-md);
+}
+
+.map-marker-label .ml-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--gradient);
+  color: var(--text-invert);
+  font-size: 10px;
+  font-weight: 700;
+  margin-right: 4px;
+}
+
+.map-marker-label.type-scenic    .ml-index { background: linear-gradient(135deg, #6366F1, #8B5CF6); }
+.map-marker-label.type-food      .ml-index { background: linear-gradient(135deg, #F59E0B, #FBBF24); }
+.map-marker-label.type-rest      .ml-index { background: linear-gradient(135deg, #A855F7, #C084FC); }
+.map-marker-label.type-transport .ml-index { background: linear-gradient(135deg, #10B981, #34D399); }
+.map-marker-label.type-hotel     .ml-index { background: linear-gradient(135deg, #EF4444, #F87171); }
+.map-marker-label.type-shopping  .ml-index { background: linear-gradient(135deg, #EC4899, #F472B6); }
+
+.map-marker-label.is-current {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  box-shadow: var(--shadow-md);
+}
+
+.map-marker-label.is-current .ml-index {
+  animation: pulse 1.6s infinite ease-in-out;
+}
+
+/* ---------- 4. 路线线条（CSS 实现） ---------- */
+.route-line {
+  position: absolute;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 1;
+}
+
+.route-line .rl-path {
+  stroke: var(--primary);
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+  filter: drop-shadow(0 1px 2px rgba(14, 165, 233, 0.3));
+}
+
+.route-line.rl-dashed .rl-path {
+  stroke-dasharray: 8 6;
+}
+
+.route-line.rl-walk .rl-path {
+  stroke: var(--success);
+  stroke-width: 2.5;
+}
+
+.route-line.rl-subway .rl-path {
+  stroke: var(--purple);
+}
+
+.route-line.rl-taxi .rl-path {
+  stroke: var(--accent);
+}
+
+.route-line .rl-arrow {
+  fill: var(--primary);
+}
+
+/* 当路线在 map-canvas 容器内时，提供整体 padding */
+.map-canvas-container .route-wrap {
+  position: relative;
+  background: var(--bg);
+  min-height: 240px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}

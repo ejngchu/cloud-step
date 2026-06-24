@@ -1,0 +1,855 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>云途 · 对话测试窗口</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      background: #f5f7fa;
+      color: #1a1a2e;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* 顶栏 */
+    .topbar {
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      color: #fff;
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+    }
+    .topbar .title { font-size: 18px; font-weight: 600; }
+    .topbar .badge {
+      background: rgba(255,255,255,0.2);
+      padding: 4px 10px;
+      border-radius: 12px;
+      font-size: 12px;
+      margin-left: 10px;
+    }
+
+    /* 调试面板 */
+    .debug-panel {
+      background: #1e1e2e;
+      color: #a9b1d6;
+      padding: 10px 20px;
+      font-size: 12px;
+      font-family: 'Consolas', 'Monaco', monospace;
+      display: flex;
+      gap: 20px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid #313244;
+    }
+    .debug-panel .item { display: flex; gap: 6px; }
+    .debug-panel .label { color: #6c7086; }
+    .debug-panel .value { color: #cdd6f4; font-weight: 600; }
+    .debug-panel .value.warn { color: #f9e2af; }
+    .debug-panel .value.ok { color: #a6e3a1; }
+    .debug-panel .value.err { color: #f38ba8; }
+
+    /* 聊天区域 */
+    .chat-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .msg {
+      max-width: 80%;
+      padding: 12px 16px;
+      border-radius: 16px;
+      line-height: 1.6;
+      font-size: 14px;
+      word-wrap: break-word;
+      white-space: pre-wrap;
+      animation: fadeIn 0.2s ease;
+    }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    .msg.user {
+      align-self: flex-end;
+      background: #667eea;
+      color: #fff;
+      border-bottom-right-radius: 4px;
+    }
+    .msg.bot {
+      align-self: flex-start;
+      background: #fff;
+      color: #1a1a2e;
+      border: 1px solid #e0e0e0;
+      border-bottom-left-radius: 4px;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+    }
+    .msg.bot pre {
+      background: #f5f7fa;
+      padding: 10px;
+      border-radius: 8px;
+      margin-top: 8px;
+      font-size: 13px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+      position: relative;
+    }
+    .draft-container {
+      position: relative;
+      margin-top: 8px;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      padding: 4px 10px;
+      background: #667eea;
+      color: #fff;
+      border: none;
+      border-radius: 4px;
+      font-size: 12px;
+      cursor: pointer;
+      z-index: 10;
+      opacity: 0.8;
+      transition: opacity 0.2s;
+    }
+    .copy-btn:hover {
+      opacity: 1;
+    }
+    .copy-btn.copied {
+      background: #4caf50;
+    }
+    .draft-content {
+      background: #f5f7fa;
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+      max-height: 500px;
+      overflow-y: auto;
+      margin: 0;
+    }
+    .msg.bot details {
+      margin-top: 8px;
+      border: 1px solid #e0e0e0;
+      border-radius: 8px;
+      padding: 8px;
+    }
+    .msg.bot summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: #667eea;
+    }
+    .msg.thinking {
+      align-self: flex-start;
+      background: #fff;
+      color: #999;
+      font-style: italic;
+      border: 1px dashed #ccc;
+    }
+    .msg.thinking::after {
+      content: '...';
+      animation: dots 1.2s infinite;
+    }
+    @keyframes dots { 0%,20% { content: '.'; } 40% { content: '..'; } 60%,100% { content: '...'; } }
+
+    /* 快捷按钮 */
+    .quick-actions {
+      padding: 8px 20px;
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      background: #fff;
+      border-top: 1px solid #e0e0e0;
+    }
+    .quick-btn {
+      padding: 6px 14px;
+      border: 1px solid #667eea;
+      background: #fff;
+      color: #667eea;
+      border-radius: 16px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .quick-btn:hover { background: #667eea; color: #fff; }
+    .quick-btn.danger { border-color: #f38ba8; color: #f38ba8; }
+    .quick-btn.danger:hover { background: #f38ba8; color: #fff; }
+    .quick-btn.primary { background: #667eea; color: #fff; border-color: #667eea; }
+    .quick-btn.primary:hover { background: #5568d3; }
+
+    /* 模态弹窗 */
+    .modal-mask {
+      position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+      background: rgba(0,0,0,0.5); z-index: 1000;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .modal-box {
+      background: #fff; border-radius: 12px; width: 90%; max-width: 600px;
+      max-height: 80vh; display: flex; flex-direction: column;
+      box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+    }
+    .modal-header {
+      padding: 16px 20px; border-bottom: 1px solid #eee;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .modal-header h3 { margin: 0; font-size: 16px; }
+    .modal-body { flex: 1; overflow-y: auto; padding: 12px 20px; }
+    .modal-footer { padding: 12px 20px; border-top: 1px solid #eee; text-align: right; }
+    .history-item {
+      padding: 12px 0; border-bottom: 1px solid #f0f0f0;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .history-item.active { background: #e8f5e9; margin: 0 -20px; padding: 12px 20px; }
+    .history-item .info { flex: 1; }
+    .history-item .title { font-weight: 600; font-size: 15px; }
+    .history-item .meta { color: #888; font-size: 12px; margin-top: 4px; }
+    .history-item .actions { display: flex; gap: 6px; }
+    .history-item button { padding: 4px 10px; border-radius: 4px; border: 1px solid #ddd; background: #fff; cursor: pointer; font-size: 12px; }
+    .history-item button:hover { background: #f5f5f5; }
+    .history-item button:disabled { opacity: 0.4; cursor: default; }
+    .history-item button.danger { color: #d32f2f; border-color: #d32f2f; }
+    .history-item button.danger:hover { background: #fbe9e7; }
+    .modal-close-btn { background: none; border: none; font-size: 20px; cursor: pointer; color: #888; }
+
+    /* 输入区域 */
+    .input-area {
+      padding: 12px 20px;
+      background: #fff;
+      border-top: 1px solid #e0e0e0;
+      display: flex;
+      gap: 10px;
+    }
+    .input-area textarea {
+      flex: 1;
+      padding: 10px 14px;
+      border: 1px solid #d0d0d0;
+      border-radius: 12px;
+      font-size: 14px;
+      resize: none;
+      height: 44px;
+      max-height: 120px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    .input-area textarea:focus { border-color: #667eea; }
+    .input-area button {
+      padding: 0 20px;
+      background: #667eea;
+      color: #fff;
+      border: none;
+      border-radius: 12px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    .input-area button:hover { background: #5568d3; }
+    .input-area button:disabled { background: #ccc; cursor: not-allowed; }
+
+    /* 滚动条 */
+    .chat-body::-webkit-scrollbar { width: 6px; }
+    .chat-body::-webkit-scrollbar-thumb { background: #ccc; border-radius: 3px; }
+  </style>
+</head>
+<body>
+
+  <!-- 顶栏 -->
+  <div class="topbar">
+    <div>
+      <span class="title">云途 · 对话测试窗口</span>
+      <span class="badge" id="phaseBadge">INTENT</span>
+    </div>
+    <div style="font-size:12px;opacity:0.8;">用于测试 5 阶段行程规划流程</div>
+  </div>
+
+  <!-- 调试面板 -->
+  <div class="debug-panel" id="debugPanel">
+    <div class="item"><span class="label">Session:</span> <span class="value" id="dbgSession">—</span></div>
+    <div class="item"><span class="label">Phase:</span> <span class="value" id="dbgPhase">INTENT</span></div>
+    <div class="item"><span class="label">Role:</span> <span class="value" id="dbgRole">intent</span></div>
+    <div class="item"><span class="label">Rounds:</span> <span class="value" id="dbgRounds">0</span></div>
+    <div class="item"><span class="label">Modify:</span> <span class="value" id="dbgModify">0</span></div>
+    <div class="item"><span class="label">Draft:</span> <span class="value" id="dbgDraft">无</span></div>
+    <div class="item"><span class="label">Memory:</span> <span class="value" id="dbgMemory">0</span></div>
+  </div>
+
+  <!-- 聊天区域 -->
+  <div class="chat-body" id="chatBody"></div>
+
+  <!-- 快捷按钮 -->
+  <div class="quick-actions">
+    <button class="quick-btn primary" id="btnNewTrip">🆕 新建旅程</button>
+    <button class="quick-btn primary" id="btnHistory">📚 旅程历史</button>
+    <button class="quick-btn" data-msg="我想去青岛威海玩5天，2大1小（孩子6岁），预算8000，从上海出发，坐高铁">完整需求示例</button>
+    <button class="quick-btn" data-msg="带孩子去海边玩几天">模糊需求</button>
+    <button class="quick-btn" data-msg="换一家更便宜的酒店">修改：换酒店</button>
+    <button class="quick-btn" data-msg="帮我加一个景点">修改：加景点</button>
+    <button class="quick-btn" data-msg="推荐几家本地餐厅">修改：推荐餐厅</button>
+    <button class="quick-btn" data-msg="方案不错，确认了">确认方案</button>
+    <button class="quick-btn" data-msg="不太满意，重新来">否决重做</button>
+    <button class="quick-btn danger" id="btnReset">重置 Session</button>
+    <button class="quick-btn danger" id="btnClearMemory">清空 Memory</button>
+  </div>
+
+  <!-- 旅程历史弹窗 -->
+  <div class="modal-mask" id="historyModal" style="display:none;">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>📚 旅程历史</h3>
+        <button class="modal-close-btn" id="btnCloseHistory">✕</button>
+      </div>
+      <div class="modal-body" id="historyList">
+        <!-- JS 动态注入 -->
+      </div>
+      <div class="modal-footer">
+        <button class="quick-btn primary" id="btnNewTripInModal">🆕 新建旅程</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 输入区域 -->
+  <div class="input-area">
+    <textarea id="msgInput" placeholder="输入消息，按 Enter 发送..." rows="1"></textarea>
+    <button id="sendBtn">发送</button>
+  </div>
+
+  <script type="module">
+    import { dialogAsync, getSession } from './js/ai/dialog-orchestrator.js';
+    import { Logger } from './js/ai/logger.js';
+
+    const chatBody = document.getElementById('chatBody');
+    const msgInput = document.getElementById('msgInput');
+    const sendBtn = document.getElementById('sendBtn');
+    let currentSession = null;
+
+    // 页面加载时恢复对话
+    (async function init() {
+      try {
+        currentSession = await getSession();
+        restoreUIFromSession();
+      } catch (e) {
+        console.error('[init] 初始化失败:', e);
+        addBot('⚠️ 初始化失败，请刷新页面重试。');
+      }
+      updateDebugPanel();
+    })();
+
+    // 从 session 恢复 UI 对话
+    function restoreUIFromSession() {
+      chatBody.innerHTML = '';
+      const messages = currentSession?.uiMessages;
+
+      if (!messages || messages.length === 0) {
+        // 没有历史，显示欢迎语（不记录到 session）
+        addBot('🤖 云途 · AI 旅行规划师（测试模式）\n\n' +
+          '告诉我你想去哪玩、玩几天、多少人、预算多少，我来帮你定制专属行程！\n\n' +
+          '💡 提示：\n' +
+          '· 可以用自然语言描述需求\n' +
+          '· 也可以点击下方快捷按钮快速测试\n' +
+          '· 顶部调试面板显示当前 Session 状态\n' +
+          '· 刷新页面后对话内容会保留', false);  // false = 不记录到 session
+        return;
+      }
+
+      // 恢复历史消息
+      for (const msg of messages) {
+        if (msg.role === 'user') {
+          addUser(msg.content, false);  // 不重复记录
+        } else if (msg.role === 'bot') {
+          addBot(msg.content, false);  // 不重复记录
+        } else if (msg.role === 'draft') {
+          addDraftWithCopy(msg.meta.draft || msg.content, msg.meta.summary || '📋 行程方案', msg.meta.open || true, false);
+        } else if (msg.role === 'system') {
+          addBot(msg.content, false);
+        }
+      }
+
+      Logger.info('test', '恢复对话历史:', messages.length, '条');
+    }
+
+    // ===== 消息渲染 =====
+    function addUser(text, saveToSession = true) {
+      const div = document.createElement('div');
+      div.className = 'msg user';
+      div.textContent = text;
+      chatBody.appendChild(div);
+      scrollToBottom();
+      if (saveToSession && currentSession) {
+        currentSession.addUIMessage('user', text);
+      }
+      return div;
+    }
+
+    function addBot(textOrHtml, saveToSession = true) {
+      const div = document.createElement('div');
+      div.className = 'msg bot';
+      // 如果包含 HTML 标签，用 innerHTML；否则用 textContent
+      if (typeof textOrHtml === 'string' && /<[a-z][\s\S]*>/i.test(textOrHtml)) {
+        div.innerHTML = textOrHtml;
+      } else {
+        div.textContent = textOrHtml;
+      }
+      chatBody.appendChild(div);
+      scrollToBottom();
+      if (saveToSession && currentSession) {
+        currentSession.addUIMessage('bot', typeof textOrHtml === 'string' ? textOrHtml : String(textOrHtml));
+      }
+      return div;
+    }
+
+    // 渲染带复制按钮的方案
+    function addDraftWithCopy(draftText, summary, open, saveToSession = true) {
+      const div = document.createElement('div');
+      div.className = 'msg bot';
+
+      const details = document.createElement('details');
+      if (open) details.open = true;
+
+      const summaryEl = document.createElement('summary');
+      summaryEl.textContent = summary;
+      details.appendChild(summaryEl);
+
+      const container = document.createElement('div');
+      container.className = 'draft-container';
+
+      const copyBtn = document.createElement('button');
+      copyBtn.className = 'copy-btn';
+      copyBtn.textContent = '📋 复制';
+      copyBtn.onclick = function() {
+        navigator.clipboard.writeText(draftText).then(() => {
+          copyBtn.textContent = '✅ 已复制';
+          copyBtn.classList.add('copied');
+          setTimeout(() => {
+            copyBtn.textContent = '📋 复制';
+            copyBtn.classList.remove('copied');
+          }, 2000);
+        }).catch(() => {
+          // fallback
+          const ta = document.createElement('textarea');
+          ta.value = draftText;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          copyBtn.textContent = '✅ 已复制';
+          copyBtn.classList.add('copied');
+          setTimeout(() => {
+            copyBtn.textContent = '📋 复制';
+            copyBtn.classList.remove('copied');
+          }, 2000);
+        });
+      };
+      container.appendChild(copyBtn);
+
+      const pre = document.createElement('pre');
+      pre.className = 'draft-content';
+      pre.textContent = draftText;
+      container.appendChild(pre);
+
+      details.appendChild(container);
+      div.appendChild(details);
+      chatBody.appendChild(div);
+      scrollToBottom();
+      if (saveToSession && currentSession) {
+        currentSession.addUIMessage('draft', '', { draft: draftText, summary, open: !!open });
+      }
+      return div;
+    }
+
+    function addThinking() {
+      const div = document.createElement('div');
+      div.className = 'msg thinking';
+      div.textContent = '云途正在思考';
+      chatBody.appendChild(div);
+      scrollToBottom();
+      return div;
+    }
+
+    function scrollToBottom() {
+      chatBody.scrollTop = chatBody.scrollHeight;
+    }
+
+    function escapeHtml(str) {
+      if (!str) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    // ===== 发送消息 =====
+    async function sendMessage(text) {
+      if (!text || !text.trim()) return;
+      addUser(text.trim());
+      msgInput.value = '';
+      msgInput.style.height = 'auto';
+
+      const thinking = addThinking();
+      sendBtn.disabled = true;
+
+      try {
+        const res = await dialogAsync({
+          message: text.trim(),
+          onProgress: (progressText) => {
+            // 流式更新 thinking 消息
+            if (thinking) {
+              thinking.textContent = progressText;
+            }
+          },
+        });
+
+        if (thinking) thinking.remove();
+        sendBtn.disabled = false;
+
+        console.log('[dialogAsync result]', res);
+
+        if (res.type === 'error') {
+          addBot('⚠️ ' + res.reply);
+        } else if (res.type === 'ready_to_generate') {
+          // 用户已确认，先显示生成提示，然后自动触发实际生成
+          addBot(res.reply);
+          updateDebugPanel();
+          // 延迟一小会儿让用户看到提示，然后自动触发生成
+          setTimeout(() => {
+            autoGenerate();
+          }, 800);
+          return; // 提前返回，保持 thinking 状态
+        } else if (res.type === 'reply') {
+          addBot(res.reply);
+          if (res.draft && res.action !== 'none' && res.action !== 'ask') {
+            // 修改后的方案，展开显示
+            addDraftWithCopy(res.draft, '📋 更新后的方案', true);
+          }
+        } else if (res.type === 'draft') {
+          addBot(res.reply);
+          if (res.draft) {
+            addDraftWithCopy(res.draft, '📋 行程方案', true);
+          }
+        } else if (res.type === 'confirmed') {
+          addBot(res.reply);
+        } else {
+          addBot(res.reply || '好的，我来帮您规划～');
+        }
+
+        updateDebugPanel();
+      } catch (err) {
+        if (thinking) thinking.remove();
+        sendBtn.disabled = false;
+        console.error('[dialogAsync error]', err);
+        const isTimeout = err.message && err.message.includes('超时');
+        const errorMsg = isTimeout
+          ? '⏱️ 生成超时了\n\n方案生成可能需要 30-90 秒，刚才有点慢了一些。你可以：\n1. 点击下方"重试"按钮再试一次\n2. 或者稍后再试，可能是网络比较慢'
+          : '出错了：' + (err.message || '未知错误');
+        const retryBtn = isTimeout
+          ? '\n\n<button onclick="window._retryGenerate()" style="margin-top:8px;padding:6px 16px;background:#667eea;color:#fff;border:none;border-radius:6px;cursor:pointer;">🔄 重试生成</button>'
+          : '';
+        addBot('⚠️ ' + errorMsg + retryBtn);
+        updateDebugPanel();
+      }
+    }
+
+    // 自动触发方案生成（用户确认后调用）
+    async function autoGenerate() {
+      const thinking = addThinking();
+      sendBtn.disabled = true;
+
+      try {
+        const res = await dialogAsync({
+          message: '',
+          onProgress: (progressText) => {
+            if (thinking) {
+              thinking.textContent = progressText;
+            }
+          },
+        });
+
+        if (thinking) thinking.remove();
+        sendBtn.disabled = false;
+
+        console.log('[autoGenerate result]', res);
+
+        if (res.type === 'error') {
+          addBot('⚠️ ' + res.reply);
+        } else if (res.type === 'draft') {
+          addBot(res.reply);
+          if (res.draft) {
+            addDraftWithCopy(res.draft, '📋 行程方案', true);
+          }
+        } else {
+          addBot(res.reply || '方案生成完成！');
+          if (res.draft) {
+            addDraftWithCopy(res.draft, '📋 行程方案', true);
+          }
+        }
+
+        updateDebugPanel();
+      } catch (err) {
+        if (thinking) thinking.remove();
+        sendBtn.disabled = false;
+        console.error('[autoGenerate error]', err);
+        const isTimeout = err.message && err.message.includes('超时');
+        const errorMsg = isTimeout
+          ? '⏱️ 生成超时了\n\n方案生成可能需要 30-90 秒，刚才有点慢了一些。你可以：\n1. 点击下方"重试"按钮再试一次\n2. 或者稍后再试，可能是网络比较慢'
+          : '出错了：' + (err.message || '未知错误');
+        const retryBtn = isTimeout
+          ? '\n\n<button onclick="window._retryGenerate()" style="margin-top:8px;padding:6px 16px;background:#667eea;color:#fff;border:none;border-radius:6px;cursor:pointer;">🔄 重试生成</button>'
+          : '';
+        addBot('⚠️ ' + errorMsg + retryBtn);
+        updateDebugPanel();
+      }
+    }
+
+    // 重试生成（全局函数，供按钮调用
+    window._retryGenerate = function() {
+      sendMessage('确认，重新生成方案');
+    };
+
+    // ===== 调试面板更新 =====
+    function updateDebugPanel() {
+      try {
+        // 从 localStorage 读取 session 信息
+        const activeId = localStorage.getItem('yuntu_active_session');
+        const sessionData = activeId ? localStorage.getItem('session_' + activeId) : null;
+        const session = sessionData ? JSON.parse(sessionData) : null;
+
+        if (session) {
+          document.getElementById('dbgSession').textContent = session.id?.substring(0, 16) + '...';
+          document.getElementById('dbgPhase').textContent = session.phase || '—';
+          document.getElementById('dbgPhase').className = 'value ' + (
+            session.phase === 'CONFIRMED' ? 'ok' :
+            session.phase === 'REJECTED' ? 'err' : ''
+          );
+          document.getElementById('dbgRole').textContent = session.role || '—';
+          document.getElementById('dbgRounds').textContent = session.rounds?.length || 0;
+          const modifyCount = (session.rounds || []).filter(r => r.decisions && r.decisions.modification).length;
+          document.getElementById('dbgModify').textContent = modifyCount;
+          document.getElementById('dbgDraft').textContent = session.currentDraft ? '有 (' + session.currentDraft.length + ' 字)' : '无';
+          document.getElementById('dbgDraft').className = 'value ' + (session.currentDraft ? 'ok' : '');
+          document.getElementById('phaseBadge').textContent = session.phase || 'INTENT';
+        } else {
+          document.getElementById('dbgSession').textContent = '—';
+        }
+
+        // Session 总数信息
+        const sessionCount = Object.keys(localStorage).filter(k => k.startsWith('session_')).length;
+        const curActiveId = activeId || 'none';
+        document.getElementById('dbgSession').textContent = sessionCount + ' 个 (活跃: ' + curActiveId.slice(0, 12) + '...)';
+
+        // Memory 信息
+        const memData = localStorage.getItem('yuntu_memory');
+        const mem = memData ? JSON.parse(memData) : {};
+        const memEntries = Object.values(mem);
+        const prefEntry = memEntries.find(e => e.type === 'preference');
+        const prefItems = prefEntry?.content?.length || 0;
+        document.getElementById('dbgMemory').textContent = `${memEntries.length} 条 (偏好${prefItems}项)`;
+      } catch (e) {
+        console.warn('[debug panel] 更新失败:', e.message);
+      }
+    }
+
+    // ===== 事件绑定 =====
+    sendBtn.addEventListener('click', () => {
+      sendMessage(msgInput.value);
+    });
+
+    msgInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendMessage(msgInput.value);
+      }
+    });
+
+    // 自适应高度
+    msgInput.addEventListener('input', () => {
+      msgInput.style.height = 'auto';
+      msgInput.style.height = Math.min(msgInput.scrollHeight, 120) + 'px';
+    });
+
+    // 快捷按钮
+    document.querySelectorAll('.quick-btn[data-msg]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        sendMessage(btn.dataset.msg);
+      });
+    });
+
+    // 重置 Session（TRAE 预览环境下避免 confirm/reload 触发 React #185）
+    document.getElementById('btnReset').addEventListener('click', () => {
+      // 不用 confirm()，直接清空 + 跳转（带时间戳避免缓存）
+      Object.keys(localStorage).forEach(k => {
+        if (k.startsWith('session_') || k.startsWith('yuntu_')) {
+          localStorage.removeItem(k);
+        }
+      });
+      // 用 location.href 跳转（比 reload 更不容易触发 TRAE 容器崩溃）
+      window.location.href = window.location.pathname + '?t=' + Date.now();
+    });
+
+    // 新建旅程
+    document.getElementById('btnNewTrip').addEventListener('click', async () => {
+      if (!confirm('确定要开始新旅程规划吗？\n当前会话会被保存到历史，可以随时回看。')) return;
+      const { getAgent } = await import('./js/ai/dialog-orchestrator.js');
+      const agent = await getAgent();
+
+      // 获取偏好信息用于友好提示
+      const prefCount = agent.memory.getStats().preferences;
+
+      agent.session.newSession();
+      currentSession = agent.session;
+      chatBody.innerHTML = '';
+      const prefHint = prefCount > 0 ? `\n\n📌 你的偏好（共 ${prefCount} 条）和历史画像都还在，我依然记得你。` : '';
+      addBot('🆕 新旅程已开启！告诉我您想去哪玩～' + prefHint);
+      updateDebugPanel();
+    });
+
+    // 旅程历史
+    document.getElementById('btnHistory').addEventListener('click', async () => {
+      await renderHistoryList();
+      document.getElementById('historyModal').style.display = 'flex';
+    });
+
+    document.getElementById('btnCloseHistory').addEventListener('click', () => {
+      document.getElementById('historyModal').style.display = 'none';
+    });
+
+    // 点击遮罩层关闭弹窗
+    document.getElementById('historyModal').addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) {
+        document.getElementById('historyModal').style.display = 'none';
+      }
+    });
+
+    // ESC 关闭弹窗
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        const modal = document.getElementById('historyModal');
+        if (modal.style.display !== 'none') {
+          modal.style.display = 'none';
+        }
+      }
+    });
+
+    document.getElementById('btnNewTripInModal').addEventListener('click', async () => {
+      if (!confirm('确定要开始新旅程规划吗？')) return;
+      const { getAgent } = await import('./js/ai/dialog-orchestrator.js');
+      const agent = await getAgent();
+      const prefCount = agent.memory.getStats().preferences;
+      agent.session.newSession();
+      currentSession = agent.session;
+      chatBody.innerHTML = '';
+      const prefHint = prefCount > 0 ? `\n\n📌 你的偏好（共 ${prefCount} 条）和历史画像都还在，我依然记得你。` : '';
+      addBot('🆕 新旅程已开启！告诉我您想去哪玩～' + prefHint);
+      document.getElementById('historyModal').style.display = 'none';
+      updateDebugPanel();
+    });
+
+    // 渲染历史列表
+    async function renderHistoryList() {
+      const { getAgent } = await import('./js/ai/dialog-orchestrator.js');
+      const agent = await getAgent();
+      const sessions = agent.session.listAll();
+      const list = document.getElementById('historyList');
+
+      if (sessions.length === 0) {
+        list.innerHTML = '<div style="text-align:center;color:#888;padding:40px;">暂无历史旅程</div>';
+        return;
+      }
+
+      const phaseLabels = {
+        INTENT: '需求收集',
+        EXPLORER: '方案生成',
+        ORCHESTRATOR: '方案调整',
+        CONFIRMED: '已确认',
+        REJECTED: '已否决',
+      };
+
+      list.innerHTML = sessions.map(s => `
+        <div class="history-item ${s.isActive ? 'active' : ''}">
+          <div class="info">
+            <div class="title">${s.title || '新旅程'}${s.isActive ? ' <span style="background:#667eea;color:#fff;font-size:11px;padding:1px 6px;border-radius:10px;margin-left:4px;">当前</span>' : ''}</div>
+            <div class="meta">
+              ${s.destination ? s.destination + ' · ' : ''}${phaseLabels[s.phase] || s.phase} · ${new Date(s.updatedAt).toLocaleString('zh-CN')}
+            </div>
+          </div>
+          <div class="actions">
+            <button onclick="window._switchSession('${s.id}')" ${s.isActive ? 'disabled' : ''}>${s.isActive ? '当前' : '查看'}</button>
+            <button class="danger" onclick="window._deleteSession('${s.id}')">删除</button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    window._switchSession = async (sessionId) => {
+      const { getAgent } = await import('./js/ai/dialog-orchestrator.js');
+      const agent = await getAgent();
+      const session = agent.session.switchTo(sessionId);
+      currentSession = agent.session;
+      document.getElementById('historyModal').style.display = 'none';
+      chatBody.innerHTML = '';
+      if (session && session.uiMessages && session.uiMessages.length > 0) {
+        for (const msg of session.uiMessages) {
+          if (msg.role === 'user') {
+            addUser(msg.content, false);
+          } else if (msg.role === 'bot') {
+            addBot(msg.content, false);
+          } else if (msg.role === 'draft') {
+            addDraftWithCopy(msg.meta.draft || msg.content, msg.meta.summary || '📋 行程方案', msg.meta.open || true, false);
+          } else if (msg.role === 'system') {
+            addBot(msg.content, false);
+          }
+        }
+      } else {
+        addBot(`📂 已切换到: ${session?.title || '新旅程'}\n\n当前阶段: ${session?.phase || 'INTENT'}\n${session?.currentDraft ? '方案已生成' : '暂无方案'}`);
+      }
+      updateDebugPanel();
+    };
+
+    window._deleteSession = async (sessionId) => {
+      if (!confirm('确定要删除这个旅程吗？此操作不可恢复。')) return;
+      const { getAgent } = await import('./js/ai/dialog-orchestrator.js');
+      const agent = await getAgent();
+      const wasActive = agent.session.current.id === sessionId;
+      agent.session.delete(sessionId);
+      currentSession = agent.session;
+      // 如果删除的是活跃 session，更新聊天界面显示新 session 内容
+      if (wasActive) {
+        const newSession = agent.session.current;
+        chatBody.innerHTML = '';
+        addBot(`📂 已切换到: ${newSession.title || '新旅程'}\n\n当前阶段: ${newSession.phase || 'INTENT'}\n${newSession.currentDraft ? '方案已生成' : '暂无方案'}`);
+      }
+      await renderHistoryList();
+      updateDebugPanel();
+    };
+
+    // 清空 Memory
+    document.getElementById('btnClearMemory').addEventListener('click', async () => {
+      if (!confirm('确定要清空所有记忆缓存吗？\n这会清除已保存的用户偏好，但不会影响历史旅程。')) return;
+      const { getAgent } = await import('./js/ai/dialog-orchestrator.js');
+      const agent = await getAgent();
+      agent.memory.clear();
+      addBot('🗑️ Memory 已清空（用户偏好已清除）。');
+      updateDebugPanel();
+    });
+
+    // ===== 初始化 =====
+    addBot('🤖 云途 · AI 旅行规划师（测试模式）\n\n' +
+      '你好！我是云途旅行规划师。告诉我你想去哪玩、玩几天、多少人、预算多少，我来帮你定制专属行程。\n\n' +
+      '💡 提示：\n' +
+      '· 可以用自然语言描述需求\n' +
+      '· 也可以点击下方快捷按钮快速测试\n' +
+      '· 顶部调试面板显示当前 Session 状态');
+
+    updateDebugPanel();
+  </script>
+
+</body>
+</html>

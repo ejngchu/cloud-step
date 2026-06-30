@@ -13,6 +13,8 @@
  * 参考：Mem0（记忆提取+冲突检测）、LlamaIndex FactExtraction（事实抽取）
  */
 
+import { Logger } from '../logger.js';
+
 const STORAGE_KEY = 'yuntu_memory';
 
 const TYPE_PREFERENCE = 'preference';
@@ -37,7 +39,7 @@ export class Memory {
       }
       return parsed;
     } catch (e) {
-      console.warn('[Memory] load 失败:', e.message);
+      Logger.warn('memory-store', 'load 失败:', e.message);
       return {};
     }
   }
@@ -49,7 +51,7 @@ export class Memory {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(this.entries));
     } catch (e) {
-      console.error('[Memory] save 失败:', e.message);
+      Logger.error('memory-store', 'save 失败:', e.message);
     }
   }
 
@@ -76,7 +78,7 @@ export class Memory {
     };
 
     this._save();
-    console.info(`[Memory] 写入: ${fullKey}`);
+    Logger.info('memory-store', `写入: ${fullKey}`);
   }
 
   /**
@@ -221,7 +223,7 @@ export class Memory {
       this.entries = {};
     }
     this._save();
-    console.info(`[Memory] 已清空${type ? ` ${type}` : '全部'}记忆`);
+    Logger.info('memory-store', `已清空${type ? ` ${type}` : '全部'}记忆`);
   }
 }
 

@@ -13,7 +13,7 @@ import { ProfileStore } from './stores/profile-store.js';
 import { SessionStore } from './stores/session-store.js';
 import { Memory } from './stores/memory-store.js';
 import { Logger } from './logger.js';
-import { _callAPI, _extractJson } from './llm-client.js';
+import { _callAPI, _callWithRetry, _extractJson, MAX_OUTPUT_TOKENS } from './llm-client.js';
 
 // 系统 prompt 缓存
 let _agentsMd = null;
@@ -39,8 +39,6 @@ export class Agent {
     this.logger = Logger;
 
     // 系统 prompt（懒加载）
-    this._agentsMd = null;
-    this._soulMd = null;
     this._rolePrompts = {}; // role → markdown prompt 缓存
   }
 
@@ -54,8 +52,6 @@ export class Agent {
     if (_soulMd === null) {
       _soulMd = await _loadMarkdown('/SOUL.md');
     }
-    this._agentsMd = _agentsMd;
-    this._soulMd = _soulMd;
     this.logger.info('agent', `初始化完成，当前角色: ${this.role}`);
   }
 
@@ -84,26 +80,36 @@ export class Agent {
 
   /**
    * 构造完整 system prompt
+   *
+   * 设计原则（v2 架构）：
+   *   - system prompt 只放"长期记忆"：角色定义、用户画像、用户偏好、已确认的 keyDecisions 摘要
+   *   - 不再塞入完整 sessionMd（避免与 history messages 重复，浪费 token 也容易让 LLM 困惑）
+   *   - 多轮对话流通过 _buildHistoryMessages() 注入到 messages 数组
    */
   async _buildSystemPrompt() {
     const rolePrompt = await this._loadRolePrompt(this.role);
     const userProfile = this.profile.load();
-    const sessionMd = this.session.toMarkdown();
 
     // 注入记忆：仅用户偏好
     const prefMemory = this.memory.getPreferencesMarkdown();
 
+    // keyDecisions 摘要（替代完整 sessionMd，减少 system prompt token 消耗）
+    const keyDecisions = this.session.decisions || {};
+    const decisionsSummary = Object.keys(keyDecisions).length > 0
+      ? JSON.stringify(keyDecisions, null, 2)
+      : '（暂无）';
+
     return `# 系统指令
 
-${this._soulMd || ''}
+${_soulMd || ''}
 
-${this._agentsMd || ''}
+${_agentsMd || ''}
 
 # 当前用户画像
 ${userProfile}
 ${prefMemory ? '\n' + prefMemory + '\n' : ''}
-# 当前会话上下文
-${sessionMd}
+# 已确认的需求信息（keyDecisions 摘要，详细对话见 messages 历史）
+${decisionsSummary}
 
 # 当前角色指令
 ${rolePrompt}
@@ -111,7 +117,51 @@ ${rolePrompt}
   }
 
   /**
+   * 构造历史对话 messages
+   *
+   * 把 session.rounds 转为标准的 [{role:'user'},{role:'assistant'},...] 格式
+   * 让 LLM 看到完整的对话流，避免"重复询问已提供信息"的问题
+   *
+   * 注意：1M tokens 上下文窗口足够，无需截断
+   *
+   * @returns {Array<{role:string,content:string}>}
+   */
+  _buildHistoryMessages() {
+    const rounds = this.session.current?.rounds || [];
+    const messages = [];
+    for (const r of rounds) {
+      // 用户消息
+      if (r.user) {
+        messages.push({ role: 'user', content: r.user });
+      }
+      // AI 回复：LLM 的回复是 JSON 对象，这里取 reply 字段作为对话内容
+      // 如果回复本身就是字符串，直接使用
+      if (r.ai) {
+        let aiContent = r.ai;
+        // 如果 ai 是 JSON 字符串，尝试提取 reply 字段
+        if (typeof aiContent === 'string' && aiContent.trim().startsWith('{')) {
+          try {
+            const parsed = JSON.parse(aiContent);
+            if (parsed.reply && typeof parsed.reply === 'string') {
+              aiContent = parsed.reply;
+            }
+          } catch {
+            // 解析失败，保留原始字符串
+          }
+        }
+        messages.push({ role: 'assistant', content: aiContent });
+      }
+    }
+    return messages;
+  }
+
+  /**
    * LLM 决策（核心方法）
+   *
+   * v2 架构：
+   *   - messages = [system, ...history, user]  ← 注入完整历史对话
+   *   - temperature 默认 0.6（intent 需要一定灵活性，避免过度确定）
+   *
    * @param {string} userMessage - 用户输入
    * @param {object} options - { temperature, maxTokens }
    * @returns {object} LLM 返回的 JSON 对象
@@ -119,29 +169,38 @@ ${rolePrompt}
   async think(userMessage, options = {}) {
     const systemPrompt = await this._buildSystemPrompt();
 
+    // 构造标准对话流：system → 历史对话 → 当前用户消息
     const messages = [
       { role: 'system', content: systemPrompt },
+      ...this._buildHistoryMessages(),
       { role: 'user', content: userMessage },
     ];
 
     const config = {
       maxTokens: options.maxTokens || 2000,
-      temperature: options.temperature || 0.4,
+      temperature: options.temperature || 0.6,
       response_format: { type: 'json_object' },
       timeoutMs: options.timeoutMs || 60000,
     };
 
     const startTime = Date.now();
-    this.logger.info('agent', `think 调用 [${this.role}]`, { message: userMessage.substring(0, 100) });
+    this.logger.info('agent', `think 调用 [${this.role}]`, {
+      message: userMessage.substring(0, 100),
+      historyRounds: this.session.current?.rounds?.length || 0,
+      temperature: config.temperature,
+    });
 
     try {
-      const rawText = await _callAPI(messages, config);
+      const rawText = await _callWithRetry(messages, config);
       const duration = Date.now() - startTime;
       this.logger.info('agent', `think 完成 [${this.role}] ${duration}ms`);
 
       // 解析 JSON
       try {
         const parsed = _extractJson(rawText);
+        // ===== 调试日志 =====
+        this.logger.info('agent', `_extractJson 结果: ${JSON.stringify(parsed).substring(0, 300)}`);
+        // ====================
         if (parsed && typeof parsed === 'object') {
           return parsed;
         }
@@ -163,6 +222,11 @@ ${rolePrompt}
   /**
    * JSON 解析失败时的兜底回复提取
    * 尝试从原始文本中提取有用的回复内容
+   *
+   * 策略（按优先级）：
+   * 1. 提取 "reply": "..." 字段
+   * 2. 从自然语言文本中提取有意义的回复段落（跳过纯推理/分析内容）
+   * 3. 提取第一行非空文本
    */
   _extractFallbackReply(rawText) {
     if (!rawText) {
@@ -171,7 +235,7 @@ ${rolePrompt}
 
     const text = typeof rawText === 'string' ? rawText : String(rawText);
 
-    // 尝试提取 reply 字段的值（用正则匹配 "reply": "..." 格式）
+    // 1. 尝试提取 reply 字段的值
     const replyMatch = text.match(/"reply"\s*:\s*"((?:[^"\\]|\\.)*)"/);
     if (replyMatch) {
       try {
@@ -182,8 +246,43 @@ ${rolePrompt}
       }
     }
 
-    // 尝试提取第一行非空文本作为回复
-    const firstLine = text.split('\n').find(l => l.trim() && !l.trim().startsWith('{') && !l.trim().startsWith('```'));
+    // 2. 从自然语言文本中提取有意义的回复段落
+    //    跳过纯推理标记（如"让我想想"、"分析："等前缀行），提取真正的回复内容
+    const lines = text.split('\n');
+    const meaningfulLines = [];
+    let foundReply = false;
+    const skipPatterns = [
+      /^(让我想想|我来分析|分析一下|好的，让我|首先|其次|最后|第一|第二|第三|第[一二三四五六七八九十]步)/,
+      /^(思考|推理|分析|判断|决策|原因|思路)[:：]/,
+      /^[-•*]\s*(思考|分析|判断|原因|思路)/,
+    ];
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) {
+        if (foundReply && meaningfulLines.length > 0) meaningfulLines.push('');
+        continue;
+      }
+      // 跳过代码块标记
+      if (line.startsWith('```')) continue;
+      // 跳过纯推理行
+      if (!foundReply && skipPatterns.some(p => p.test(line))) continue;
+      // 跳过 JSON 相关行
+      if (line.startsWith('{') || line.startsWith('}')) continue;
+      // 收集回复内容
+      foundReply = true;
+      meaningfulLines.push(line);
+      // 限制最大长度，避免返回超长内容
+      if (meaningfulLines.join('\n').length > 2000) break;
+    }
+
+    const replyContent = meaningfulLines.join('\n').trim();
+    if (replyContent && replyContent.length > 5) {
+      return { reply: replyContent, _raw: rawText };
+    }
+
+    // 3. 兜底：提取第一行非空文本
+    const firstLine = lines.find(l => l.trim() && !l.trim().startsWith('{') && !l.trim().startsWith('```'));
     if (firstLine) {
       return { reply: firstLine.trim().replace(/^["']|["']$/g, ''), _raw: rawText };
     }
@@ -193,6 +292,9 @@ ${rolePrompt}
 
   /**
    * 自由问答（不要求 JSON 格式）
+   *
+   * v2 架构：同样注入历史对话，让 LLM 看到完整对话流
+   *
    * @param {string} userMessage - 用户输入
    * @param {object} options - { temperature, maxTokens }
    * @returns {string} LLM 返回的文本
@@ -200,8 +302,10 @@ ${rolePrompt}
   async chat(userMessage, options = {}) {
     const systemPrompt = await this._buildSystemPrompt();
 
+    // 构造标准对话流：system → 历史对话 → 当前用户消息
     const messages = [
       { role: 'system', content: systemPrompt },
+      ...this._buildHistoryMessages(),
       { role: 'user', content: userMessage },
     ];
 
@@ -212,7 +316,9 @@ ${rolePrompt}
     };
 
     const startTime = Date.now();
-    this.logger.info('agent', `chat 调用 [${this.role}]`);
+    this.logger.info('agent', `chat 调用 [${this.role}]`, {
+      historyRounds: this.session.current?.rounds?.length || 0,
+    });
 
     try {
       const rawText = await _callAPI(messages, config);
@@ -324,11 +430,10 @@ ${adjustment}
 请输出调整后的完整方案 Markdown（必须保留原有所有详细信息，只修改用户要求调整的部分）：`;
 
     // 直接调用 LLM API，不使用角色 system prompt
-    const { _callAPI } = await import('./llm-client.js');
     const result = await _callAPI([
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
-    ], { maxTokens: 8000, temperature: 0.5, timeoutMs: 90000 });
+    ], { maxTokens: MAX_OUTPUT_TOKENS, temperature: 0.5, timeoutMs: 280000 });
 
     // 直接更新 session 中的方案
     this.session.setDraft(result);

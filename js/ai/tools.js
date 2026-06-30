@@ -8,6 +8,7 @@ import { CITY_COORDS, DESTINATIONS } from '../constants.js';
 import { haversineKm } from '../utils/geo.js';
 import { getDataSync } from '../data/data-manager.js';
 import { AMAP_KEY, AMAP_SECRET, MEITUAN_KEY, FLIGGY_KEY, API_ENDPOINTS, isApiAvailable } from '../config/api-config.js';
+import { Logger } from './logger.js';
 
 // ============================================================
 // 统一返回格式
@@ -18,7 +19,7 @@ function ok(data, source, confidence = 'high') {
 }
 
 function fail(source, error, mockData) {
-  console.warn(`[Tools] ${source} 调用失败: ${error}，使用 mock 数据`);
+  Logger.warn('tools', `${source} 调用失败: ${error}，使用 mock 数据`);
   return {
     success: false,
     source,
@@ -115,7 +116,7 @@ async function _queryTrain(origin, destination, apiAvailable) {
         }));
       }
     } catch (e) {
-      console.warn('[Tools] 12306 API 调用失败:', e.message);
+      Logger.warn('tools', '12306 API 调用失败:', e.message);
       // 降级到 mock
     }
   }
@@ -271,7 +272,7 @@ async function _queryDrive(origin, destination, apiAvailable) {
         }];
       }
     } catch (e) {
-      console.warn('[Tools] 高德路径 API 调用失败:', e.message);
+      Logger.warn('tools', '高德路径 API 调用失败:', e.message);
       // 降级到 mock
     }
   }
@@ -567,7 +568,7 @@ export async function toolAccommodation(cityKey, budgetPerNight, preferences = {
       const result = await _queryMeituanHotel(cityKey, budgetPerNight);
       if (result) return result;
     } catch (e) {
-      console.warn('[Tools] 美团住宿 API 失败:', e.message);
+      Logger.warn('tools', '美团住宿 API 失败:', e.message);
     }
   }
 
@@ -583,7 +584,6 @@ async function _queryMeituanHotel(cityKey, budgetPerNight) {
 
 async function _queryLocalHotel(cityKey, budgetPerNight, center, preferences) {
   // 从本地 JSON 读取 POI，过滤出酒店类型
-  const { getDataSync } = await import('../data/data-manager.js');
   const data = getDataSync(cityKey);
 
   const hotels = (data.hotels || []).slice(0, 5).map(h => ({
@@ -629,7 +629,6 @@ async function _queryLocalHotel(cityKey, budgetPerNight, center, preferences) {
  */
 export async function toolAttraction(cityKey, poiIds, dateRange) {
   // 从本地 JSON 读取景点数据
-  const { getDataSync } = await import('../data/data-manager.js');
   const data = getDataSync(cityKey);
   const pois = data.pois || [];
 
@@ -672,7 +671,6 @@ export async function toolAttraction(cityKey, poiIds, dateRange) {
  */
 export async function toolDining(cityKey, lat, lng, budgetPerMeal, preferences = {}) {
   // 从本地 JSON 读取餐厅数据
-  const { getDataSync } = await import('../data/data-manager.js');
   const data = getDataSync(cityKey);
   const pois = data.pois || [];
 
@@ -738,7 +736,7 @@ export async function toolGroupTour(cityKey, days, dateRange) {
       const result = await _queryFliggyTour(cityKey, days);
       if (result) return result;
     } catch (e) {
-      console.warn('[Tools] 飞猪跟团游 API 失败:', e.message);
+      Logger.warn('tools', '飞猪跟团游 API 失败:', e.message);
     }
   }
 

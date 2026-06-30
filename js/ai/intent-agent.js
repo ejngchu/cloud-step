@@ -6,6 +6,7 @@
 import * as Prompts from './prompts.js';
 import { _callAPI } from './llm-client.js';
 import { mergeParams, getMissingFields, getOptionalFields, isReadyForFraming, addMessage, Phase } from './context.js';
+import { Logger } from './logger.js';
 
 /**
  * 对话动作枚举
@@ -56,7 +57,7 @@ export async function analyzeIntent(userMessage, ctx) {
   try {
     parsed = _extractJson(llmResult);
   } catch (e) {
-    console.warn('[IntentAgent] JSON 解析失败，降级为规则匹配:', e.message);
+    Logger.warn('intent-agent', 'JSON 解析失败，降级为规则匹配:', e.message);
     return _fallbackAnalyze(userMessage, ctx);
   }
 

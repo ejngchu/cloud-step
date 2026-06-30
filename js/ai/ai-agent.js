@@ -15,6 +15,7 @@ import { plannerRequest, modifierRequest, requestRevision } from './llm-client.j
 import { createTravelContext, Phase, addMessage, mergeParams } from './context.js';
 import { analyzeIntent, IntentAction } from './intent-agent.js';
 import { exploreFraming } from './explorer-agent.js';
+import { Logger } from './logger.js';
 
 let _lastLlmError = null;
 
@@ -449,7 +450,7 @@ export async function dialogAsync(options) {
         };
     }
   } catch (err) {
-    console.error('[AIAgent] dialogAsync 异常:', err);
+    Logger.error('ai-agent', 'dialogAsync 异常:', err);
     return {
       type: 'error',
       reply: '抱歉，出了点小问题，请再说一次～',
@@ -486,7 +487,7 @@ async function _doPlan(context) {
       llmError: null,
     };
   } catch (err) {
-    console.error('[AIAgent] 详细规划失败:', err);
+    Logger.error('ai-agent', '详细规划失败:', err);
     return {
       type: 'error',
       reply: '规划过程出了点问题，我来重试一次...',
@@ -557,7 +558,7 @@ async function _generateDetailedPlan(context) {
       llmError: null,
     };
   } catch (err) {
-    console.warn('[AIAgent] LLM 详细规划失败，回退到本地引擎:', err.message);
+    Logger.warn('ai-agent', 'LLM 详细规划失败，回退到本地引擎:', err.message);
     // 回退到本地引擎
     const fallbackCtx = {
       DEST_KEY: destKey, DEST_NAME: destName,
@@ -621,7 +622,7 @@ export async function generateAsync(params) {
     rawItinerary = r.itinerary;
     llmReasoning = r.reasoning;
   } catch (err) {
-    console.warn('[AIAgent] LLM 调用失败（含重试），回退到本地引擎：', err?.message);
+    Logger.warn('ai-agent', 'LLM 调用失败（含重试），回退到本地引擎：', err?.message);
     _lastLlmError = {
       message: err?.message || String(err), stage: err?.stage || 'unknown',
       name: err?.name || 'Error', parseError: err?.cause?.parseError || null,
@@ -644,7 +645,7 @@ export async function generateAsync(params) {
 
   if (!rawItinerary) {
     _lastLlmError = { message: 'LLM 返回了空行程数据', stage: 'api_call', name: 'EmptyResponseError' };
-    console.warn('[AIAgent] LLM 返回空行程，回退到本地引擎');
+    Logger.warn('ai-agent', 'LLM 返回空行程，回退到本地引擎');
     const fallbackCtx = {
       DEST_KEY, DEST_NAME, DAYS, PEOPLE, BUDGET, START, PREFS,
       center, transportCompared, selectedTransport, data
@@ -714,7 +715,7 @@ export async function generateAsync(params) {
         llmReasoning = (llmReasoning || []).concat(['第一轮规划超预算，已按反馈精简景点与住宿。']);
       }
     } catch (err) {
-      console.warn('[AIAgent] LLM 修订失败，保留原计划：', err?.message);
+      Logger.warn('ai-agent', 'LLM 修订失败，保留原计划：', err?.message);
     }
   }
 
@@ -764,7 +765,7 @@ export async function modifyAsync(currentItinerary, userInstruction) {
       };
     }
   } catch (err) {
-    console.warn('[AIAgent] LLM modify 失败，尝试本地规则：', err?.message);
+    Logger.warn('ai-agent', 'LLM modify 失败，尝试本地规则：', err?.message);
     _lastLlmError = { message: err?.message || String(err), stage: err?.stage || 'api_call', name: err?.name || 'Error' };
   }
 

@@ -851,7 +851,141 @@ console.log(json.data.itemList.length, '条火车票');
 
 ---
 
-## 九、参考资源
+## 九、多城市/长行程超时问题与分段调用方案
+
+### 9.1 问题现象
+
+当 `ai-search` 查询涉及 **3个及以上城市** 或 **7天以上** 的行程时，飞猪 MCP 后端返回 `504 Gateway Timeout`：
+
+```
+MCP HTTP 504: Gateway Time-out
+URL: http://flyai.open.fliggy.com/mcp
+```
+
+### 9.2 系统性测试结果
+
+| 测试编号 | Query | 城市数 | 天数 | 结果 |
+|---------|-------|:------:|:----:|:----:|
+| T1 | 上海→云南大理丽江5日游 | 2 | 5 | ✅ 成功 |
+| T2 | 上海→云南大理丽江6日游 | 2 | 6 | ✅ 成功 |
+| T3 | 上海→云南大理丽江7日游 | 3(含昆明) | 7 | ❌ 504 |
+| T4 | 上海→云南大理丽江香格里拉5日游 | 3 | 5 | ❌ 504 |
+| T5 | 上海→云南大理丽江香格里拉6日游 | 3 | 6 | ❌ 504 |
+| T6 | 上海→云南大理丽江香格里拉7日游 | 3 | 7 | ❌ 504 |
+| T7 | 上海→云南北部(昆大丽香)10日游 | 4 | 10 | ❌ 504 |
+| T8 | 上海→昆明大理丽江3天 | 3 | 3 | ❌ 504 |
+| T9 | 上海→昆明大理3天 | 2 | 3 | ✅ 成功 |
+
+### 9.3 根因分析
+
+**核心变量是城市数量，而非天数。**
+
+- **2 城市以内**（如大理+丽江、昆明+大理）：无论天数多少，均能成功返回
+- **3 城市及以上**（如昆明+大理+丽江）：即使只有 3 天，也会 504 超时
+
+原因推测：飞猪 MCP 后端在处理多城市行程时，需要为每个城市独立搜索酒店、景点、交通等数据，查询复杂度随城市数呈指数增长，导致处理时间超过网关超时阈值（约 30-60 秒）。
+
+### 9.4 分段调用方案
+
+**核心思路**：将多城市行程拆分为多个 **2 城市段落**，逐段调用 `ai-search`，最后合并结果。
+
+#### 拆分规则
+
+```
+用户输入：上海出发 昆明→大理→丽江→香格里拉 10日游
+
+拆分为 3 段：
+  段1：上海→昆明 3日游（去程段）
+  段2：昆明→大理→丽江 4日游（中间段）
+  段3：丽江→香格里拉→上海 3日游（返程段）
+```
+
+**拆分原则**：
+1. 每段最多 **2 个城市**
+2. 每段标注"出发地→目的地"和"第X-Y天"
+3. 前一段的终点是下一段的起点
+4. 总天数按城市重要性和距离合理分配
+
+#### 验证结果
+
+**段1：昆明3日游 → 大理**
+
+```
+Prompt：上海出发 昆明3日游 2大 飞机 预算10000元，然后去大理
+结果：✅ 成功，返回完整行程（翠湖→滇池→西山→大理古城）
+```
+
+**段2：丽江+香格里拉4日游**
+
+```
+Prompt：大理出发 丽江香格里拉4日游 2大 飞机到丽江 预算15000元
+结果：✅ 成功，返回完整行程（玉龙雪山→束河→独克宗→普达措）
+```
+
+**合并效果**：两段合计覆盖 4 城市、7 天行程，总预算和交通衔接均可在合并时调整。
+
+### 9.5 分段调用的合并策略
+
+```javascript
+// 伪代码：多城市行程分段规划
+async function planMultiCityTrip(params) {
+  const { cities, totalDays, budget, ... } = params;
+
+  // 1. 将城市按路线顺序拆分为 2 城市段
+  const segments = splitIntoPairs(cities);
+  // segments = [
+  //   { from: '上海', to: '昆明', days: 3 },
+  //   { from: '昆明', to: '丽江', days: 4 },
+  //   { from: '丽江', to: '上海', days: 3 }
+  // ]
+
+  // 2. 逐段调用 ai-search
+  const results = [];
+  for (const seg of segments) {
+    const prompt = buildSegmentPrompt(seg, params);
+    const result = await toolFlyaiAISearch(prompt);
+    results.push(result);
+  }
+
+  // 3. 合并结果，调整衔接
+  return mergeSegments(results, {
+    adjustTransit: true,    // 调整城际交通衔接
+    distributeBudget: true, // 按天数分配总预算
+    deduplicateHotels: true // 去重住宿推荐
+  });
+}
+
+function buildSegmentPrompt(seg, params) {
+  const isLast = seg.to === params.endCity || seg.to === params.startCity;
+  return `${seg.from}出发 ${seg.to}${seg.days}日游 ` +
+    `${params.people}人 ${params.transport} ` +
+    `预算${Math.round(seg.days / params.totalDays * params.budget)}元` +
+    (isLast ? `，最后一天返回${params.startCity}` : '');
+}
+```
+
+### 9.6 分段调用的注意事项
+
+| 注意项 | 说明 |
+|--------|------|
+| **预算分配** | 按天数比例分配总预算到各段 |
+| **交通衔接** | 前一段终点→后一段起点的交通需单独处理（可能需要额外调用 search-train/flight） |
+| **住宿去重** | 两段交界城市的住宿只需推荐一次 |
+| **日期连续性** | 各段日期需连续，避免出现空档 |
+| **失败降级** | 某段超时时，该段 fallback 到 search-hotel + search-poi 的组合查询 |
+
+### 9.7 适用场景总结
+
+| 行程类型 | 推荐方案 | 说明 |
+|----------|---------|------|
+| **1-2 城市，1-6 天** | 单次 ai-search | 直接调用，成功率高 |
+| **3+ 城市，任意天数** | 分段 ai-search | 拆分为多个 2 城市段，逐段调用 |
+| **单城市深度游（7天+）** | 单次 ai-search | 单城市不受天数限制 |
+| **任何行程需要精确数据** | search-* 命令 | 用于交叉验证 ai-search 的估算价格 |
+
+---
+
+## 十、参考资源
 
 - FlyAI Skill 首页：https://skills.sh/alibaba-flyai/flyai-skill/flyai
 - FlyAI CLI npm：https://www.npmjs.com/package/@fly-ai/flyai-cli

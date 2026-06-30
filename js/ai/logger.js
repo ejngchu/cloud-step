@@ -3,7 +3,7 @@
  *
  * 分级：DEBUG / INFO / WARN / ERROR
  * 可通过 URL 参数 ?log=info 控制级别
- * 支持输出到 console + 调试面板
+ * 输出：console + 调试面板
  */
 
 const LEVELS = { DEBUG: 0, INFO: 1, WARN: 2, ERROR: 3 };
@@ -24,25 +24,29 @@ function formatTimestamp() {
   return new Date().toISOString().slice(11, 23);
 }
 
-function log(level, source, message, data) {
-  if (level < CURRENT_LEVEL) return;
-
-  const ts = formatTimestamp();
-  const levelName = Object.keys(LEVELS).find(k => LEVELS[k] === level);
-  const prefix = `[${ts}] [${levelName}] [${source}]`;
-  const output = `${prefix} ${message}`;
-
-  if (level === LEVELS.ERROR) {
-    console.error(output, data !== undefined ? data : '');
-  } else if (level === LEVELS.WARN) {
-    console.warn(output, data !== undefined ? data : '');
-  } else {
-    console.log(output, data !== undefined ? data : '');
-  }
-
-  // 输出到调试面板（如果存在）
-  if (window.__yuntuDebugPanel) {
-    window.__yuntuDebugPanel.push({ ts, level: levelName, source, message, data });
+function log(level, tag, ...args) {
+  try {
+    if (level < CURRENT_LEVEL) return;
+    const time = new Date().toISOString();
+    const levelName = Object.keys(LEVELS).find(k => LEVELS[k] === level) || '?';
+    // 安全序列化：Error 对象 JSON.stringify 会丢失 message/stack，需特殊处理
+    const safeArgs = args.map(a => {
+      if (a instanceof Error) {
+        return `${a.name}: ${a.message}` + (a.stack ? '\n' + a.stack.split('\n').slice(0, 3).join('\n') : '');
+      }
+      if (a && typeof a === 'object') {
+        try { return JSON.stringify(a); } catch { return String(a); }
+      }
+      return a;
+    });
+    const line = `[${time}] [${levelName}] [${tag}] ${safeArgs.join(' ')}`;
+    console.log(line);
+    // 推送到调试面板（仅浏览器环境）
+    if (typeof window !== 'undefined' && Array.isArray(window.__yuntuDebugPanel)) {
+      window.__yuntuDebugPanel.push({ time, level: levelName, tag, args: safeArgs });
+    }
+  } catch (e) {
+    // 日志失败不能影响主流程
   }
 }
 

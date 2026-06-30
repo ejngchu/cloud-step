@@ -7,6 +7,8 @@
  * 参考：OpenClaw Mem0 的长期记忆机制
  */
 
+import { Logger } from '../logger.js';
+
 const STORAGE_KEY = 'USER.md';
 
 const DEFAULT_PROFILE = `# 用户画像
@@ -46,7 +48,7 @@ export class ProfileStore {
       const stored = localStorage.getItem(STORAGE_KEY);
       return stored || DEFAULT_PROFILE;
     } catch (e) {
-      console.warn('[ProfileStore] load 失败，使用默认画像:', e.message);
+      Logger.warn('profile-store', 'load 失败，使用默认画像:', e.message);
       return DEFAULT_PROFILE;
     }
   }
@@ -59,7 +61,7 @@ export class ProfileStore {
     try {
       localStorage.setItem(STORAGE_KEY, content);
     } catch (e) {
-      console.error('[ProfileStore] save 失败:', e.message);
+      Logger.error('profile-store', 'save 失败:', e.message);
     }
   }
 
@@ -98,11 +100,11 @@ ${sessionData}
       const updated = await llmCall(prompt);
       if (updated && updated.trim()) {
         this.save(updated.trim());
-        console.info('[ProfileStore] 画像已更新');
+        Logger.info('profile-store', '画像已更新');
         return updated.trim();
       }
     } catch (e) {
-      console.warn('[ProfileStore] LLM 更新失败，保留旧画像:', e.message);
+      Logger.warn('profile-store', 'LLM 更新失败，保留旧画像:', e.message);
     }
     return oldProfile;
   }

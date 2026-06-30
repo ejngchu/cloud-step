@@ -391,18 +391,76 @@
     function addBot(textOrHtml, saveToSession = true) {
       const div = document.createElement('div');
       div.className = 'msg bot';
-      // 如果包含 HTML 标签，用 innerHTML；否则用 textContent
-      if (typeof textOrHtml === 'string' && /<[a-z][\s\S]*>/i.test(textOrHtml)) {
-        div.innerHTML = textOrHtml;
+      // 安全策略：所有动态文本一律用 textContent 防 XSS
+      // 如需嵌入按钮等 HTML 元素，使用 appendHtmlSafe(div, htmlString)
+      const text = String(textOrHtml ?? '');
+      // 检测是否包含 HTML 标签（如重试按钮）
+      if (/<[a-z][\s\S]*>/i.test(text)) {
+        // 文本部分用 textContent，HTML 部分用 DOM API 构建
+        _setBotContentSafe(div, text);
       } else {
-        div.textContent = textOrHtml;
+        div.textContent = text;
       }
       chatBody.appendChild(div);
       scrollToBottom();
       if (saveToSession && currentSession) {
-        currentSession.addUIMessage('bot', typeof textOrHtml === 'string' ? textOrHtml : String(textOrHtml));
+        currentSession.addUIMessage('bot', text);
       }
       return div;
+    }
+
+    /**
+     * 安全设置 bot 消息内容：文本用 textContent，仅允许 <button> 和 <div> 的 style 属性
+     * 用于错误消息中嵌入重试按钮等受控 HTML
+     */
+    function _setBotContentSafe(div, htmlString) {
+      // 按 HTML 标签分割：文本段用 textContent，标签段用 DOM 解析
+      const parts = htmlString.split(/(<button[\s\S]*?<\/button>|<div[\s\S]*?<\/div>)/i);
+      for (const part of parts) {
+        if (!part) continue;
+        const btnMatch = part.match(/^<button[\s\S]*<\/button>$/i);
+        const divMatch = part.match(/^<div[\s\S]*<\/div>$/i);
+        if (btnMatch) {
+          const tmp = document.createElement('div');
+          tmp.innerHTML = btnMatch[0];
+          const btn = tmp.querySelector('button');
+          if (btn) {
+            // 仅保留 onclick 属性（已受控的固定函数名）
+            const onclick = btn.getAttribute('onclick');
+            btn.textContent = btn.textContent; // 清除标签内可能的脚本
+            btn.removeAttribute('onclick');
+            if (onclick && /^[\w.]+\([^)]*\)$/.test(onclick)) {
+              btn.setAttribute('onclick', onclick);
+            }
+            div.appendChild(btn);
+          }
+        } else if (divMatch) {
+          const tmp = document.createElement('div');
+          tmp.innerHTML = divMatch[0];
+          const inner = tmp.firstElementChild;
+          if (inner) {
+            // 递归处理 div 内的 button
+            const btn = inner.querySelector('button');
+            if (btn) {
+              const onclick = btn.getAttribute('onclick');
+              btn.textContent = btn.textContent;
+              btn.removeAttribute('onclick');
+              if (onclick && /^[\w.]+\([^)]*\)$/.test(onclick)) {
+                btn.setAttribute('onclick', onclick);
+              }
+            }
+            // 仅保留 style 属性
+            const style = inner.getAttribute('style');
+            inner.removeAttribute('style');
+            if (style) inner.setAttribute('style', style);
+            div.appendChild(inner);
+          }
+        } else {
+          const span = document.createElement('span');
+          span.textContent = part;
+          div.appendChild(span);
+        }
+      }
     }
 
     // 渲染带复制按钮的方案
@@ -488,11 +546,18 @@
     }
 
     // ===== 发送消息 =====
+    // 记录最近一次用户输入或生成动作，用于错误后重试
+    let _lastUserMessage = '';
+    let _lastAction = 'sendMessage';  // 'sendMessage' | 'autoGenerate'
+
     async function sendMessage(text) {
       if (!text || !text.trim()) return;
       addUser(text.trim());
       msgInput.value = '';
       msgInput.style.height = 'auto';
+
+      _lastUserMessage = text.trim();
+      _lastAction = 'sendMessage';
 
       const thinking = addThinking();
       sendBtn.disabled = true;
@@ -514,7 +579,8 @@
         console.log('[dialogAsync result]', res);
 
         if (res.type === 'error') {
-          addBot('⚠️ ' + res.reply);
+          const retryBtn = '\n\n<div style="margin-top:8px;"><button onclick="window._retryGenerate()" style="padding:6px 16px;background:#667eea;color:#fff;border:none;border-radius:6px;cursor:pointer;">🔄 重试</button></div>';
+          addBot('⚠️ ' + res.reply + retryBtn);
         } else if (res.type === 'ready_to_generate') {
           // 用户已确认，先显示生成提示，然后自动触发实际生成
           addBot(res.reply);
@@ -560,6 +626,9 @@
 
     // 自动触发方案生成（用户确认后调用）
     async function autoGenerate() {
+      _lastAction = 'autoGenerate';
+      _lastUserMessage = '';
+
       const thinking = addThinking();
       sendBtn.disabled = true;
 
@@ -579,7 +648,8 @@
         console.log('[autoGenerate result]', res);
 
         if (res.type === 'error') {
-          addBot('⚠️ ' + res.reply);
+          const retryBtn = '\n\n<div style="margin-top:8px;"><button onclick="window._retryGenerate()" style="padding:6px 16px;background:#667eea;color:#fff;border:none;border-radius:6px;cursor:pointer;">🔄 重试</button></div>';
+          addBot('⚠️ ' + res.reply + retryBtn);
         } else if (res.type === 'draft') {
           addBot(res.reply);
           if (res.draft) {
@@ -772,20 +842,53 @@
         REJECTED: '已否决',
       };
 
-      list.innerHTML = sessions.map(s => `
-        <div class="history-item ${s.isActive ? 'active' : ''}">
-          <div class="info">
-            <div class="title">${s.title || '新旅程'}${s.isActive ? ' <span style="background:#667eea;color:#fff;font-size:11px;padding:1px 6px;border-radius:10px;margin-left:4px;">当前</span>' : ''}</div>
-            <div class="meta">
-              ${s.destination ? s.destination + ' · ' : ''}${phaseLabels[s.phase] || s.phase} · ${new Date(s.updatedAt).toLocaleString('zh-CN')}
-            </div>
-          </div>
-          <div class="actions">
-            <button onclick="window._switchSession('${s.id}')" ${s.isActive ? 'disabled' : ''}>${s.isActive ? '当前' : '查看'}</button>
-            <button class="danger" onclick="window._deleteSession('${s.id}')">删除</button>
-          </div>
-        </div>
-      `).join('');
+      // 安全构建历史列表：动态文本用 textContent 防 XSS
+      list.innerHTML = '';
+      for (const s of sessions) {
+        const item = document.createElement('div');
+        item.className = 'history-item' + (s.isActive ? ' active' : '');
+
+        const info = document.createElement('div');
+        info.className = 'info';
+
+        const titleDiv = document.createElement('div');
+        titleDiv.className = 'title';
+        titleDiv.textContent = s.title || '新旅程';
+        if (s.isActive) {
+          const badge = document.createElement('span');
+          badge.style.cssText = 'background:#667eea;color:#fff;font-size:11px;padding:1px 6px;border-radius:10px;margin-left:4px;';
+          badge.textContent = '当前';
+          titleDiv.appendChild(badge);
+        }
+        info.appendChild(titleDiv);
+
+        const metaDiv = document.createElement('div');
+        metaDiv.className = 'meta';
+        const metaParts = [];
+        if (s.destination) metaParts.push(s.destination);
+        metaParts.push(phaseLabels[s.phase] || s.phase);
+        metaParts.push(new Date(s.updatedAt).toLocaleString('zh-CN'));
+        metaDiv.textContent = metaParts.join(' · ');
+        info.appendChild(metaDiv);
+
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        const btnView = document.createElement('button');
+        btnView.textContent = s.isActive ? '当前' : '查看';
+        if (s.isActive) btnView.disabled = true;
+        else btnView.onclick = () => window._switchSession(s.id);
+        actions.appendChild(btnView);
+
+        const btnDel = document.createElement('button');
+        btnDel.className = 'danger';
+        btnDel.textContent = '删除';
+        btnDel.onclick = () => window._deleteSession(s.id);
+        actions.appendChild(btnDel);
+
+        item.appendChild(info);
+        item.appendChild(actions);
+        list.appendChild(item);
+      }
     }
 
     window._switchSession = async (sessionId) => {

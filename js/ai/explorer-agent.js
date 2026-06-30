@@ -18,45 +18,56 @@ import { addMessage, addTrace, Phase } from './context.js';
  * }>}
  */
 export async function exploreFraming(ctx) {
-  const p = ctx.params;
+  try {
+    const p = ctx.params;
 
-  // 1. 调用工具获取真实数据（并行）
-  const [transportData, accommodationData, groupTourData] = await Promise.all([
-    tools.toolTransport(p.startCity, p.destinationKey || p.destination, p.transportMode || 'mixed', p.people || 2),
-    tools.toolAccommodation(p.destinationKey || p.destination, _calcBudgetPerNight(p), p.preferences),
-    tools.toolGroupTour(p.destinationKey || p.destination, p.days || 3, null),
-  ]);
+    // 1. 调用工具获取真实数据（并行）
+    const [transportData, accommodationData, groupTourData] = await Promise.all([
+      tools.toolTransport(p.startCity, p.destinationKey || p.destination, p.transportMode || 'mixed', p.people || 2),
+      tools.toolAccommodation(p.destinationKey || p.destination, _calcBudgetPerNight(p), p.preferences),
+      tools.toolGroupTour(p.destinationKey || p.destination, p.days || 3, null),
+    ]);
 
-  // 2. 保存工具结果
-  ctx.tools.transport = transportData;
-  ctx.tools.accommodation = accommodationData;
-  ctx.tools.groupTours = groupTourData;
+    // 2. 保存工具结果
+    ctx.tools.transport = transportData;
+    ctx.tools.accommodation = accommodationData;
+    ctx.tools.groupTours = groupTourData;
 
-  // 3. 构建方案框架
-  const frame = _buildFrame(ctx, transportData, accommodationData, groupTourData);
+    // 3. 构建方案框架
+    const frame = _buildFrame(ctx, transportData, accommodationData, groupTourData);
 
-  // 4. 生成 AI 回复
-  const reply = _buildFramingReply(ctx, frame);
+    // 4. 生成 AI 回复
+    const reply = _buildFramingReply(ctx, frame);
 
-  // 5. 记录 trace
-  addTrace(ctx, {
-    step: ctx.trace.length + 1,
-    action: 'explore_frame',
-    tools: {
-      transport: transportData.success,
-      accommodation: accommodationData.success,
-      groupTours: groupTourData.success,
-    },
-    frame
-  });
+    // 5. 记录 trace
+    addTrace(ctx, {
+      step: ctx.trace.length + 1,
+      action: 'explore_frame',
+      tools: {
+        transport: transportData.success,
+        accommodation: accommodationData.success,
+        groupTours: groupTourData.success,
+      },
+      frame
+    });
 
-  // 6. 保存 AI 回复
-  addMessage(ctx, 'assistant', reply);
+    // 6. 保存 AI 回复
+    addMessage(ctx, 'assistant', reply);
 
-  // 7. 切换阶段
-  ctx.phase = Phase.FRAME_CONFIRMING;
+    // 7. 切换阶段
+    ctx.phase = Phase.FRAME_CONFIRMING;
 
-  return { reply, frame, tools: ctx.tools };
+    return { reply, frame, tools: ctx.tools };
+  } catch (err) {
+    console.error('[exploreFraming] 工具调用失败:', err);
+    return {
+      success: false,
+      error: err?.message || String(err),
+      reply: '抱歉，方案生成过程中遇到问题，请稍后重试或调整需求后再试。',
+      frame: null,
+      tools: ctx?.tools || {},
+    };
+  }
 }
 
 // ============================================================

@@ -10,9 +10,38 @@
  * - OpenClaw Thread（会话隔离）
  */
 
+import { _extractJson } from '../llm-client.js';
+import { Logger } from '../logger.js';
+
 const SESSION_PREFIX = 'session_';
 const ACTIVE_SESSION_KEY = 'yuntu_active_session';
-const MAX_ROUNDS_BEFORE_COMPRESS = 10;
+const MAX_ROUNDS_BEFORE_COMPRESS = 50;  // 1M tokens 上下文，可以放到 50 轮再压缩
+
+/**
+ * 深合并工具：将 source 深合并到 target
+ * - 数组整体替换（如 cities）
+ * - 普通对象递归合并
+ * - 原始值直接覆盖
+ * @param {object} target
+ * @param {object} source
+ */
+function _deepMerge(target, source) {
+  if (!target || typeof target !== 'object') return;
+  if (!source || typeof source !== 'object') return;
+  for (const k of Object.keys(source)) {
+    const sv = source[k];
+    if (Array.isArray(sv)) {
+      target[k] = sv.slice();  // 数组整体替换（拷贝避免共享引用）
+    } else if (sv && typeof sv === 'object') {
+      if (!target[k] || typeof target[k] !== 'object' || Array.isArray(target[k])) {
+        target[k] = {};
+      }
+      _deepMerge(target[k], sv);
+    } else {
+      target[k] = sv;
+    }
+  }
+}
 
 export class SessionStore {
   constructor() {
@@ -36,6 +65,13 @@ export class SessionStore {
       currentDraft: '',          // 当前方案 Markdown
       compressed: null,          // 压缩后的上下文摘要
       uiMessages: [],            // UI 完整对话历史（供刷新后恢复界面）
+      // 动态标志字段（v2 修复：纳入 schema 避免脏状态）
+      _pendingGeneration: false,
+      _pendingNewTrip: false,
+      _reviewDone: false,
+      _reviewResult: null,
+      _pendingMerge: false,
+      _lastDiscussion: null,
     };
   }
 
@@ -50,12 +86,28 @@ export class SessionStore {
         const data = localStorage.getItem(SESSION_PREFIX + activeId);
         if (data) {
           const parsed = JSON.parse(data);
-          console.info('[SessionStore] 恢复 session:', parsed.id);
-          return parsed;
+          // schema 迁移：补全旧 session 缺失的字段
+          const defaults = this._create();
+          const migrated = {
+            ...defaults,
+            ...parsed,
+            keyDecisions: { ...parsed.keyDecisions },  // 浅拷贝避免共享引用
+            rounds: Array.isArray(parsed.rounds) ? parsed.rounds : [],
+            uiMessages: Array.isArray(parsed.uiMessages) ? parsed.uiMessages : [],
+            // 动态标志字段重置（避免刷新后误触发）
+            _pendingGeneration: false,
+            _pendingNewTrip: false,
+            _reviewDone: false,
+            _reviewResult: null,
+            _pendingMerge: false,
+            _lastDiscussion: null,
+          };
+          Logger.info('session-store', '恢复 session:', migrated.id);
+          return migrated;
         }
       }
     } catch (e) {
-      console.warn('[SessionStore] 恢复失败，创建新 session:', e.message);
+      Logger.warn('session-store', '恢复失败，创建新 session:', e.message);
     }
     const session = this._create();
     this._save(session);
@@ -72,30 +124,30 @@ export class SessionStore {
       localStorage.setItem(SESSION_PREFIX + s.id, JSON.stringify(s));
       localStorage.setItem(ACTIVE_SESSION_KEY, s.id);
     } catch (e) {
-      console.error('[SessionStore] save 失败:', e.message);
+      Logger.error('session-store', 'save 失败:', e.message);
     }
   }
 
   /**
    * 添加一轮对话
    * @param {string} userMsg - 用户消息
-   * @param {string} aiMsg - AI 回复（摘要，最多 300 字）
+   * @param {string} aiMsg - AI 回复（完整保留）
    * @param {object} decisions - 本轮决策（增量）
    */
   addRound(userMsg, aiMsg, decisions = {}) {
     this.current.rounds.push({
-      user: userMsg,
-      ai: (aiMsg || '').substring(0, 300),
+      user: userMsg || '',
+      ai: aiMsg || '',  // 完整保留 LLM 回复（1M tokens 上下文无需截断）
       decisions,
       ts: Date.now(),
     });
 
-    // 合并关键决策
-    Object.assign(this.current.keyDecisions, decisions);
+    // 深合并关键决策（修复 Object.assign 浅合并导致嵌套字段丢失）
+    _deepMerge(this.current.keyDecisions, decisions);
 
     // 轮次过多时自动压缩
     if (this.current.rounds.length > MAX_ROUNDS_BEFORE_COMPRESS && !this.current.compressed) {
-      console.info('[SessionStore] 轮次超过 ' + MAX_ROUNDS_BEFORE_COMPRESS + '，建议压缩');
+      Logger.info('session-store', '轮次超过 ' + MAX_ROUNDS_BEFORE_COMPRESS + '，建议压缩');
     }
 
     this._save();
@@ -130,31 +182,45 @@ ${roundsText}
 
     try {
       const result = await llmCall(prompt);
-      // 尝试解析 JSON，失败则用兜底解析
       let compressed;
       if (typeof result === 'string') {
-        try {
-          compressed = JSON.parse(result);
-        } catch {
-          // 尝试从文本中提取 JSON
-          const match = result.match(/\{[\s\S]*\}/);
-          compressed = match ? JSON.parse(match[0]) : { summary: result };
+        // 使用平衡括号算法（修复贪婪正则匹配错误）
+        const extracted = _extractJson(result);
+        if (extracted && typeof extracted === 'object') {
+          compressed = extracted;
+        } else {
+          try {
+            compressed = JSON.parse(result);
+          } catch {
+            compressed = { summary: result };
+          }
         }
       } else {
         compressed = result;
       }
       this.current.compressed = compressed;
+      // 压缩成功后截断 rounds，保留最近 10 轮（避免 localStorage 溢出）
+      if (this.current.rounds.length > 10) {
+        this.current.rounds = this.current.rounds.slice(-10);
+      }
       this._save();
-      console.info('[SessionStore] 上下文已压缩');
+      Logger.info('session-store', '上下文已压缩');
       return compressed;
     } catch (e) {
-      console.warn('[SessionStore] 压缩失败:', e.message);
+      Logger.warn('session-store', '压缩失败:', e.message);
+      // 压缩失败时降级为截断（避免完全无压缩）
+      if (this.current.rounds.length > 20) {
+        this.current.rounds = this.current.rounds.slice(-10);
+        this._save();
+        Logger.info('session-store', '压缩失败，已降级为截断');
+      }
       return null;
     }
   }
 
   /**
    * 序列化为 Markdown（给 LLM 看）
+   * 完整保留所有轮次（1M tokens 上下文足够，无需截断）
    */
   toMarkdown() {
     const s = this.current;
@@ -171,13 +237,16 @@ ${roundsText}
       md += '- （暂无）\n';
     }
 
-    // 对话轮次
-    md += `\n## 对话轮次\n`;
+    // 对话轮次（完整保留所有对话）
+    md += `\n## 对话轮次（必须完整阅读后再回答）\n`;
     if (s.rounds.length === 0) {
       md += '（暂无）\n';
     } else {
       s.rounds.forEach((r, i) => {
-        md += `${i + 1}. 用户: ${r.user}\n   AI: ${r.ai}\n   决策: ${JSON.stringify(r.decisions)}\n`;
+        md += `### 第 ${i + 1} 轮\n`;
+        md += `**用户**: ${r.user}\n\n`;
+        md += `**AI**: ${r.ai}\n\n`;
+        md += `**本轮决策**: ${JSON.stringify(r.decisions)}\n\n`;
       });
     }
 
@@ -255,6 +324,9 @@ ${roundsText}
    * @param {object} meta - 额外元数据（如 draft 内容、source 等）
    */
   addUIMessage(role, content, meta = {}) {
+    if (!Array.isArray(this.current.uiMessages)) {
+      this.current.uiMessages = [];
+    }
     this.current.uiMessages.push({
       role,
       content,
@@ -274,7 +346,7 @@ ${roundsText}
   newSession() {
     this.current = this._create();
     this._save();
-    console.info('[SessionStore] 新建 session:', this.current.id);
+    Logger.info('session-store', '新建 session:', this.current.id);
     return this.current;
   }
 
@@ -312,10 +384,15 @@ ${roundsText}
   switchTo(sessionId) {
     const raw = localStorage.getItem(SESSION_PREFIX + sessionId);
     if (!raw) return null;
-    this.current = JSON.parse(raw);
-    localStorage.setItem(ACTIVE_SESSION_KEY, sessionId);
-    console.info('[SessionStore] 切换到 session:', sessionId);
-    return this.current;
+    try {
+      this.current = JSON.parse(raw);
+      localStorage.setItem(ACTIVE_SESSION_KEY, sessionId);
+      Logger.info('session-store', '切换到 session:', sessionId);
+      return this.current;
+    } catch (e) {
+      Logger.warn('session-store', '切换失败，session 数据损坏:', e.message);
+      return null;
+    }
   }
 
   /**
@@ -332,7 +409,7 @@ ${roundsText}
         this.newSession();
       }
     }
-    console.info('[SessionStore] 删除 session:', sessionId);
+    Logger.info('session-store', '删除 session:', sessionId);
   }
 
   /**

@@ -5,19 +5,24 @@
 
 import * as Prompts from './prompts.js';
 import { cityNameCN, minToTime } from '../constants.js';
+import { Logger } from './logger.js';
 
-const API_BASE = '/zen/v1';
-const MODEL = 'mimo-v2.5-free';
+// 走 proxy-server 代理，避免 CORS 问题和 API Key 暴露
+// proxy-server 路由：/api/llm/* → https://minnimax.chat/v1/*
+const API_BASE = '/api/llm';
+const MODEL = 'MiniMax-M3';
 const DEFAULT_TEMPERATURE = 0.4;
 
-const DEFAULT_API_KEY = 'sk-PF4o36mOOK8rvXVJUDm8a21J346LK0CWep34vuEFT8bbTtT3FloAtYi8ZlGpFB1X';
+// MiniMax-M3: 输入上下文 1,000,000 tokens，输出上限 131,072 tokens
+export const MAX_OUTPUT_TOKENS = 131072;
 
+// API Key 由 proxy-server 服务端注入，前端不再保存
+// 如需本地调试用自定义 Key，可在 localStorage 设置 mm_api_key（仅用于开发，会覆盖服务端 Key）
 function _apiKey() {
   try {
-    const key = localStorage.getItem('mm_api_key');
-    return key || DEFAULT_API_KEY;
+    return localStorage.getItem('mm_api_key') || '';
   } catch (e) {
-    return DEFAULT_API_KEY;
+    return '';
   }
 }
 
@@ -73,18 +78,32 @@ function _findAllBalancedJsons(text) {
 }
 
 function _scoreJsonObject(obj) {
-  // 挑出包含 itinerary 的真正行程 JSON，避免误选 preferences 之类的小对象
+  // 通用评分：挑出更有"内容"的 JSON 对象，避免误选 preferences 之类的小对象
   if (!obj || typeof obj !== 'object') return 0;
   let score = 0;
+
+  // 行程相关字段（高权重）
   if (Array.isArray(obj.reasoning)) score += 100;
   if (obj.itinerary && typeof obj.itinerary === 'object') score += 200;
   if (obj.itinerary && Array.isArray(obj.itinerary.days)) score += 150;
   if (obj.itinerary && obj.itinerary.transport) score += 50;
   if (Array.isArray(obj.days)) score += 80;
-  // 简单对象（如 preferences）不应获胜
-  const keys = Object.keys(obj).length;
-  if (keys <= 5 && score < 100) score -= 20;
-  // 字符串化后的大小作为加分（行程 JSON 通常很大）
+
+  // 通用结构字段（拆分结果、决策结果等小 JSON 也应被识别）
+  if (Array.isArray(obj.segments)) score += 60;
+  if (obj.reply && typeof obj.reply === 'string') score += 40;
+  if (obj.decisions && typeof obj.decisions === 'object') score += 40;
+  if (Array.isArray(obj.missing)) score += 20;
+  if (obj.readyForPhase3 !== undefined) score += 20;
+  if (obj.confirmedByUser !== undefined) score += 20;
+
+  // 字符串化后的大小作为加分（内容越多越可能是主结果）
+  try {
+    const size = JSON.stringify(obj).length;
+    if (size > 500) score += 30;
+    if (size > 2000) score += 30;
+  } catch {}
+
   return score;
 }
 
@@ -126,10 +145,11 @@ function _extractJson(text) {
   err.rawContent = rawOriginal.length > 800 ? rawOriginal.substring(0, 800) + '…' : rawOriginal;
   err.candidateCount = candidates.length;
   err.isTruncated = _isJsonTruncated(candidates[candidates.length - 1] || '');
-  console.warn('[LLMClient] JSON parse failed: all candidates invalid',
-    '\n  candidateCount:', candidates.length,
-    '\n  isTruncated:', err.isTruncated,
-    '\n  rawContent (前800字符):', err.rawContent);
+  Logger.warn('llm-client', 'JSON parse failed: all candidates invalid', {
+    candidateCount: candidates.length,
+    isTruncated: err.isTruncated,
+    rawContent: err.rawContent,
+  });
   throw err;
 }
 
@@ -157,12 +177,27 @@ function _isJsonTruncated(text) {
   return false;
 }
 
-export function _callAPI(messages, config = {}) {
+function _isRetryableError(err, status) {
+  if (err?.name === 'AbortError') return false;
+  if (status === 429) return true;
+  if (status >= 500 && status < 600) return true;
+  if (!status && err && (err.message?.includes('Failed to fetch') || err.message?.includes('NetworkError'))) return true;
+  return false;
+}
+
+function _extractStatus(err) {
+  const m = String(err.message || '').match(/HTTP (\d+)/);
+  return m ? Number(m[1]) : null;
+}
+
+function _sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function _callAPIWithRetry(messages, config, attempt = 0) {
   const apiKey = _apiKey();
-  if (!apiKey) {
-    return Promise.reject(new Error('API Key 未配置，请在 localStorage 中设置 mm_api_key'));
-  }
-  // mimo-v2.5-free 是思考模型，需要较大 token 配额
+  // apiKey 为空时走 proxy-server 代理（Key 由服务端注入）
+  const maxRetries = config.maxRetries != null ? config.maxRetries : 3;
   const safeMaxTokens = Number(config.maxTokens) || 12000;
   const body = {
     model: MODEL,
@@ -177,32 +212,96 @@ export function _callAPI(messages, config = {}) {
   const timeoutMs = config.timeoutMs || 60000;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  return fetch(API_BASE + '/chat/completions', {
-    method: 'POST',
-    headers: { 'Authorization': 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: controller.signal
-  }).then(resp => {
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
+    const resp = await fetch(API_BASE + '/chat/completions', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
     clearTimeout(timer);
-    if (!resp.ok) return resp.text().then(t => { throw new Error('HTTP ' + resp.status + ': ' + t); });
-    return resp.json();
-  }).then(data => {
+
+    if (!resp.ok) {
+      const text = await resp.text();
+      const err = new Error('HTTP ' + resp.status + ': ' + text);
+      err.status = resp.status;
+
+      if (_isRetryableError(err, resp.status) && attempt < maxRetries) {
+        const baseDelay = resp.status === 429 ? 3000 : 1000;
+        const delay = baseDelay * Math.pow(2, attempt);
+        Logger.warn('llm-client', `HTTP ${resp.status}，第 ${attempt + 1} 次重试（${delay}ms 后）`);
+        await _sleep(delay);
+        return _callAPIWithRetry(messages, config, attempt + 1);
+      }
+      throw err;
+    }
+
+    const data = await resp.json();
     const choice = data?.choices?.[0];
     const msg = choice?.message || choice?.messages?.[0];
-    const content = msg?.content
+    let content = msg?.content
       || msg?.reasoning
       || data?.reply
       || data?.choices?.[0]?.text;
     if (!content) throw new Error('响应无内容: ' + JSON.stringify(data));
+
+    // MiniMax-M3 等推理模型会输出 <think>...</think> 标签，需要剥离
+    // 保留 think 内容到日志（用于调试），但不在最终输出中显示
+    const thinkMatch = content.match(/<think>([\s\S]*?)<\/think>/);
+    if (thinkMatch) {
+      Logger.info('llm-client', '检测到 <think> 推理内容', {
+        thinkLength: thinkMatch[1].length,
+        finishReason: choice?.finish_reason,
+        usage: data?.usage,
+      });
+      // 剥离所有 <think>...</think> 块
+      content = content.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+    }
+
+    // 记录 token 用量和完成原因（用于诊断截断问题）
+    const finishReason = choice?.finish_reason;
+    const usage = data?.usage;
+    if (finishReason === 'length') {
+      Logger.warn('llm-client', '输出因 max_tokens 截断', {
+        finishReason,
+        usage,
+        contentLength: content.length,
+      });
+    } else if (usage) {
+      Logger.info('llm-client', 'LLM 响应统计', {
+        finishReason,
+        promptTokens: usage.prompt_tokens,
+        completionTokens: usage.completion_tokens,
+        totalTokens: usage.total_tokens,
+        contentLength: content.length,
+      });
+    }
+
     return content;
-  }).catch(err => {
+  } catch (err) {
     clearTimeout(timer);
-    if (err.name === 'AbortError') throw new Error('API 请求超时（' + timeoutMs / 1000 + 's）');
+    if (err.name === 'AbortError') {
+      throw new Error('API 请求超时（' + timeoutMs / 1000 + 's）');
+    }
+    const status = _extractStatus(err);
+    if (_isRetryableError(err, status) && attempt < maxRetries) {
+      const baseDelay = status === 429 ? 3000 : 1000;
+      const delay = baseDelay * Math.pow(2, attempt);
+      Logger.warn('llm-client', `请求失败，第 ${attempt + 1} 次重试（${delay}ms 后）: ${err.message}`);
+      await _sleep(delay);
+      return _callAPIWithRetry(messages, config, attempt + 1);
+    }
     throw err;
-  });
+  }
 }
 
-function _callWithRetry(messages, config) {
+export function _callAPI(messages, config = {}) {
+  return _callAPIWithRetry(messages, config, 0);
+}
+
+export function _callWithRetry(messages, config) {
   const baseTokens = Number(config.maxTokens) || 12000;
   return _callAPI(messages, Object.assign({}, config, { maxTokens: baseTokens })).then(text => {
     try {
@@ -210,19 +309,18 @@ function _callWithRetry(messages, config) {
       return text;
     } catch (e) {
       if (e.name === 'LLMParseError' && e.isTruncated) {
-        const doubled = Math.min(baseTokens * 2, 32000);
-        console.warn('[LLMClient] JSON 被截断，自动重试（max_tokens=' + doubled + '）…');
+        // 截断：翻倍 max_tokens 重试
+        const doubled = Math.min(baseTokens * 2, MAX_OUTPUT_TOKENS);
+        Logger.warn('llm-client', `JSON 被截断，自动重试（max_tokens=${doubled}）`);
         return _callAPI(messages, Object.assign({}, config, { maxTokens: doubled })).then(retryText => {
-          try {
-            _extractJson(retryText);
-            return retryText;
-          } catch (e2) {
-            e2.retried = true;
-            throw e2;
-          }
+          // 重试后不再校验 JSON，直接返回（即使解析失败也交给调用者处理）
+          return retryText;
         });
       }
-      throw e;
+      // 非截断的 JSON 解析失败（如 LLM 返回纯文本/含 think 标签残留）：
+      // 返回原始文本，让调用者（agent.think）走 _extractFallbackReply 兜底逻辑
+      Logger.warn('llm-client', 'JSON 解析失败（非截断），返回原始文本交调用者处理', { error: e.message });
+      return text;
     }
   });
 }
@@ -251,6 +349,7 @@ function _normalizeItinerary(parsed, baseParams) {
         indoor: !!poi.indoor,
         tags: Array.isArray(poi.tags) ? poi.tags.slice(0, 4) : [],
         description: poi.description || item.description || '',
+        durationMin: durMin,
         source: poi.source || 'llm_dynamic'
       };
     });
@@ -370,7 +469,7 @@ export function plannerRequest(p) {
     wrapped.stage = err.name === 'LLMParseError' ? 'json_parse' : 'api_call';
     wrapped.destination = p.destination || '';
     wrapped.retried = err.retried || false;
-    console.error('[LLMClient] plannerRequest 最终失败:', wrapped.message);
+    Logger.error('llm-client', 'plannerRequest 最终失败:', wrapped.message);
     throw wrapped;
   });
 }
@@ -414,7 +513,7 @@ export function requestRevision(currentItinerary, validation, userParams) {
   return _callWithRetry([
     { role: 'system', content: Prompts.revisionSystemPrompt() },
     { role: 'user', content: Prompts.revisionUserPrompt(userParams, validation) }
-  ], { temperature: 0.3, maxTokens: 3500, response_format: { type: 'json_object' } }).then(text => {
+  ], { temperature: 0.3, maxTokens: 16000, response_format: { type: 'json_object' }, timeoutMs: 180000 }).then(text => {
     const parsed = _extractJson(text);
     const itinerary = _normalizeItinerary(parsed, userParams || {});
     return { itinerary, reasoning: parsed.reasoning || ['已按预算压缩。'] };

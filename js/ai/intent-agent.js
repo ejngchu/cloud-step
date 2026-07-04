@@ -46,7 +46,7 @@ export async function analyzeIntent(userMessage, ctx) {
     llmResult = await _callAPI([
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt }
-    ], { maxTokens: 1500, temperature: 0.3, response_format: { type: 'json_object' } });
+    ], { maxTokens: 16000, temperature: 0.3, response_format: { type: 'json_object' } });
   } catch (e) {
     // LLM 调用失败，降级为规则匹配
     return _fallbackAnalyze(userMessage, ctx);

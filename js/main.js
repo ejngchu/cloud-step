@@ -177,11 +177,8 @@ function handleChatMessage(text) {
 
     if (res.type === 'reply') {
       // AI 回复（追问/确认/修改结果）
+      // 注意：reply 类型不显示方案，方案只在 draft 类型中显示（避免方案未变时重复展示）
       addBot(res.reply);
-      // 如果有更新后的方案，显示（转义防 XSS）
-      if (res.draft) {
-        addBot('<details><summary>📋 当前方案（点击展开）</summary>\n\n<pre style="white-space:pre-wrap;word-wrap:break-word;">' + _escapeHtml(res.draft) + '</pre>\n\n</details>');
-      }
       return;
     }
 
@@ -195,22 +192,14 @@ function handleChatMessage(text) {
     }
 
     if (res.type === 'review_result') {
-      // 方案审核结果
+      // 方案审核结果（方案未变，不重复显示）
       addBot(res.reply);
-      // 如果有更新后的方案，显示
-      if (res.draft) {
-        addBot('<details><summary>📋 当前方案（点击展开）</summary>\n\n<pre style="white-space:pre-wrap;word-wrap:break-word;">' + _escapeHtml(res.draft) + '</pre>\n\n</details>');
-      }
       return;
     }
 
     if (res.type === 'confirmed') {
-      // 方案已确认
+      // 方案已确认（归档，不重复显示方案）
       addBot(res.reply);
-      // 同时展示完整方案（折叠状态）
-      if (res.draft) {
-        addBot('<details><summary>📋 已确认的完整方案（点击展开）</summary>\n\n<pre style="white-space:pre-wrap;word-wrap:break-word;">' + _escapeHtml(res.draft) + '</pre>\n\n</details>');
-      }
       return;
     }
 

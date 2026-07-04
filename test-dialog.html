@@ -149,15 +149,24 @@
     .msg.thinking {
       align-self: flex-start;
       background: #fff;
-      color: #999;
-      font-style: italic;
-      border: 1px dashed #ccc;
+      color: #667eea;
+      font-style: normal;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      padding: 12px 16px;
+      margin-bottom: 8px;
+      white-space: normal;
+      min-height: auto;
     }
-    .msg.thinking::after {
-      content: '...';
-      animation: dots 1.2s infinite;
+    .thinking-spinner {
+      width: 16px;
+      height: 16px;
+      border: 2px solid #e5e7eb;
+      border-top-color: #667eea;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
     }
-    @keyframes dots { 0%,20% { content: '.'; } 40% { content: '..'; } 60%,100% { content: '...'; } }
+    @keyframes spin { to { transform: rotate(360deg); } }
 
     /* 快捷按钮 */
     .quick-actions {
@@ -265,16 +274,16 @@
   <div class="topbar">
     <div>
       <span class="title">云途 · 对话测试窗口</span>
-      <span class="badge" id="phaseBadge">INTENT</span>
+      <span class="badge" id="stateBadge">需求收集中</span>
     </div>
-    <div style="font-size:12px;opacity:0.8;">用于测试 5 阶段行程规划流程</div>
+    <div style="font-size:12px;opacity:0.8;">用于测试对话流程（派生状态架构）</div>
   </div>
 
   <!-- 调试面板 -->
   <div class="debug-panel" id="debugPanel">
     <div class="item"><span class="label">Session:</span> <span class="value" id="dbgSession">—</span></div>
-    <div class="item"><span class="label">Phase:</span> <span class="value" id="dbgPhase">INTENT</span></div>
-    <div class="item"><span class="label">Role:</span> <span class="value" id="dbgRole">intent</span></div>
+    <div class="item"><span class="label">State:</span> <span class="value" id="dbgState">gathering_info</span></div>
+    <div class="item"><span class="label">Role:</span> <span class="value" id="dbgRole">planner</span></div>
     <div class="item"><span class="label">Rounds:</span> <span class="value" id="dbgRounds">0</span></div>
     <div class="item"><span class="label">Modify:</span> <span class="value" id="dbgModify">0</span></div>
     <div class="item"><span class="label">Draft:</span> <span class="value" id="dbgDraft">无</span></div>
@@ -525,7 +534,22 @@
     function addThinking() {
       const div = document.createElement('div');
       div.className = 'msg thinking';
-      div.textContent = '云途正在思考';
+      div.innerHTML = `
+        <div style="display:flex;align-items:center;gap:8px;">
+          <div class="thinking-spinner"></div>
+          <span class="thinking-label">云途正在思考</span>
+        </div>
+        <div style="margin-top:8px;display:none;" class="thinking-progress">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#999;margin-bottom:4px;gap:8px;">
+            <span class="progress-stage" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">准备中...</span>
+            <span class="progress-time" style="flex-shrink:0;white-space:nowrap;">--</span>
+          </div>
+          <div style="height:4px;background:#e5e7eb;border-radius:2px;overflow:hidden;">
+            <div class="progress-bar" style="height:100%;background:linear-gradient(90deg,#667eea,#764ba2);width:0%;transition:width 0.5s ease;"></div>
+          </div>
+          <div style="display:flex;gap:4px;margin-top:4px;" class="progress-dots"></div>
+        </div>
+      `;
       chatBody.appendChild(div);
       scrollToBottom();
       return div;
@@ -533,6 +557,44 @@
 
     function scrollToBottom() {
       chatBody.scrollTop = chatBody.scrollHeight;
+    }
+
+    /**
+     * 更新 thinking 元素的进度显示（sendMessage 和 autoGenerate 共用）
+     * @param {HTMLElement} thinking - addThinking() 返回的 DOM 元素
+     * @param {string|object} progress - 进度信息
+     */
+    function _updateThinkingProgress(thinking, progress) {
+      if (!thinking) return;
+      if (typeof progress === 'string') {
+        const label = thinking.querySelector('.thinking-label');
+        if (label) label.textContent = progress;
+      } else if (typeof progress === 'object') {
+        const progressContainer = thinking.querySelector('.thinking-progress');
+        const stageEl = thinking.querySelector('.progress-stage');
+        const timeEl = thinking.querySelector('.progress-time');
+        const barEl = thinking.querySelector('.progress-bar');
+        const dotsEl = thinking.querySelector('.progress-dots');
+
+        if (progressContainer && stageEl && barEl) {
+          progressContainer.style.display = 'block';
+          stageEl.textContent = progress.stage || '处理中...';
+
+          if (progress.percent !== undefined) {
+            barEl.style.width = `${Math.min(progress.percent, 95)}%`;
+          }
+
+          if (progress.timeRemaining) {
+            timeEl.textContent = `约剩 ${progress.timeRemaining}`;
+          }
+
+          if (progress.dots && dotsEl) {
+            dotsEl.innerHTML = progress.dots.map((d, i) =>
+              `<div style="width:8px;height:8px;border-radius:50%;background:${d ? '#667eea' : '#e5e7eb'};transition:background 0.3s;"></div>`
+            ).join('');
+          }
+        }
+      }
     }
 
     function escapeHtml(str) {
@@ -565,11 +627,8 @@
       try {
         const res = await dialogAsync({
           message: text.trim(),
-          onProgress: (progressText) => {
-            // 流式更新 thinking 消息
-            if (thinking) {
-              thinking.textContent = progressText;
-            }
+          onProgress: (progress) => {
+            _updateThinkingProgress(thinking, progress);
           },
         });
 
@@ -577,13 +636,15 @@
         sendBtn.disabled = false;
 
         console.log('[dialogAsync result]', res);
+        // 附加处理时间（duration 由 dialogAsync 返回，单位 ms）
+        const dur = res.duration ? ` ⏱️${(res.duration / 1000).toFixed(1)}s` : '';
 
         if (res.type === 'error') {
           const retryBtn = '\n\n<div style="margin-top:8px;"><button onclick="window._retryGenerate()" style="padding:6px 16px;background:#667eea;color:#fff;border:none;border-radius:6px;cursor:pointer;">🔄 重试</button></div>';
-          addBot('⚠️ ' + res.reply + retryBtn);
+          addBot('⚠️ ' + res.reply + dur + retryBtn);
         } else if (res.type === 'ready_to_generate') {
           // 用户已确认，先显示生成提示，然后自动触发实际生成
-          addBot(res.reply);
+          addBot(res.reply + dur);
           updateDebugPanel();
           // 延迟一小会儿让用户看到提示，然后自动触发生成
           setTimeout(() => {
@@ -591,20 +652,17 @@
           }, 800);
           return; // 提前返回，保持 thinking 状态
         } else if (res.type === 'reply') {
-          addBot(res.reply);
-          if (res.draft && res.action !== 'none' && res.action !== 'ask') {
-            // 修改后的方案，展开显示
-            addDraftWithCopy(res.draft, '📋 更新后的方案', true);
-          }
+          // reply 类型：方案未变（discuss/collect_info/query_data/error），不重复展示
+          addBot(res.reply + dur);
         } else if (res.type === 'draft') {
-          addBot(res.reply);
+          addBot(res.reply + dur);
           if (res.draft) {
             addDraftWithCopy(res.draft, '📋 行程方案', true);
           }
         } else if (res.type === 'confirmed') {
-          addBot(res.reply);
+          addBot(res.reply + dur);
         } else {
-          addBot(res.reply || '好的，我来帮您规划～');
+          addBot((res.reply || '好的，我来帮您规划～') + dur);
         }
 
         updateDebugPanel();
@@ -635,10 +693,8 @@
       try {
         const res = await dialogAsync({
           message: '',
-          onProgress: (progressText) => {
-            if (thinking) {
-              thinking.textContent = progressText;
-            }
+          onProgress: (progress) => {
+            _updateThinkingProgress(thinking, progress);
           },
         });
 
@@ -646,17 +702,21 @@
         sendBtn.disabled = false;
 
         console.log('[autoGenerate result]', res);
+        const dur = res.duration ? ` ⏱️${(res.duration / 1000).toFixed(1)}s` : '';
 
         if (res.type === 'error') {
           const retryBtn = '\n\n<div style="margin-top:8px;"><button onclick="window._retryGenerate()" style="padding:6px 16px;background:#667eea;color:#fff;border:none;border-radius:6px;cursor:pointer;">🔄 重试</button></div>';
-          addBot('⚠️ ' + res.reply + retryBtn);
+          addBot('⚠️ ' + res.reply + dur + retryBtn);
         } else if (res.type === 'draft') {
-          addBot(res.reply);
+          addBot(res.reply + dur);
           if (res.draft) {
             addDraftWithCopy(res.draft, '📋 行程方案', true);
           }
+        } else if (res.type === 'ready_to_generate') {
+          // autoGenerate 时 LLM 仍判断需要更多信息 → 显示提示让用户补充
+          addBot(res.reply + dur);
         } else {
-          addBot(res.reply || '方案生成完成！');
+          addBot((res.reply || '处理完成') + dur);
           if (res.draft) {
             addDraftWithCopy(res.draft, '📋 行程方案', true);
           }
@@ -684,6 +744,24 @@
       sendMessage('确认，重新生成方案');
     };
 
+    // ===== 派生状态计算（与 session-store.js _deriveSessionState 保持一致）=====
+    function _deriveStateLabel(session) {
+      if (!session) return 'gathering_info';
+      if (session.confirmed === true) return 'confirmed';
+      if (session.currentDraft) return 'plan_ready';
+      const kd = session.keyDecisions || {};
+      const required = ['destination', 'days', 'people', 'budget', 'startCity', 'transportMode', 'cities'];
+      const missing = required.filter(f => {
+        const v = kd[f];
+        if (v == null) return true;
+        if (typeof v === 'string' && v.trim() === '') return true;
+        if (Array.isArray(v) && v.length === 0) return true;
+        if (typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0) return true;
+        return false;
+      });
+      return missing.length === 0 ? 'ready_to_generate' : 'gathering_info';
+    }
+
     // ===== 调试面板更新 =====
     function updateDebugPanel() {
       try {
@@ -694,18 +772,29 @@
 
         if (session) {
           document.getElementById('dbgSession').textContent = session.id?.substring(0, 16) + '...';
-          document.getElementById('dbgPhase').textContent = session.phase || '—';
-          document.getElementById('dbgPhase').className = 'value ' + (
-            session.phase === 'CONFIRMED' ? 'ok' :
-            session.phase === 'REJECTED' ? 'err' : ''
-          );
-          document.getElementById('dbgRole').textContent = session.role || '—';
+          // 派生状态（不存储 phase，由数据计算）
+          const state = _deriveStateLabel(session);
+          const stateCssClass = state === 'confirmed' ? 'ok' :
+            state === 'plan_ready' ? 'ok' : '';
+          document.getElementById('dbgState').textContent = state;
+          document.getElementById('dbgState').className = 'value ' + stateCssClass;
+          document.getElementById('dbgRole').textContent = session.role || 'planner';
           document.getElementById('dbgRounds').textContent = session.rounds?.length || 0;
-          const modifyCount = (session.rounds || []).filter(r => r.decisions && r.decisions.modification).length;
+          // 修改轮次基于 rounds.meta.action 判断（modify_plan 统一涵盖单点/多点/合并讨论）
+          const modifyCount = (session.rounds || []).filter(r =>
+            r.meta && r.meta.action === 'modify_plan'
+          ).length;
           document.getElementById('dbgModify').textContent = modifyCount;
           document.getElementById('dbgDraft').textContent = session.currentDraft ? '有 (' + session.currentDraft.length + ' 字)' : '无';
           document.getElementById('dbgDraft').className = 'value ' + (session.currentDraft ? 'ok' : '');
-          document.getElementById('phaseBadge').textContent = session.phase || 'INTENT';
+          // 顶栏状态标签
+          const stateLabels = {
+            gathering_info: '需求收集中',
+            ready_to_generate: '待生成方案',
+            plan_ready: '已生成方案',
+            confirmed: '已确认',
+          };
+          document.getElementById('stateBadge').textContent = stateLabels[state] || state;
         } else {
           document.getElementById('dbgSession').textContent = '—';
         }
@@ -834,12 +923,11 @@
         return;
       }
 
-      const phaseLabels = {
-        INTENT: '需求收集',
-        EXPLORER: '方案生成',
-        ORCHESTRATOR: '方案调整',
-        CONFIRMED: '已确认',
-        REJECTED: '已否决',
+      const stateLabels = {
+        gathering_info: '需求收集中',
+        ready_to_generate: '待生成方案',
+        plan_ready: '已生成方案',
+        confirmed: '已确认',
       };
 
       // 安全构建历史列表：动态文本用 textContent 防 XSS
@@ -866,7 +954,7 @@
         metaDiv.className = 'meta';
         const metaParts = [];
         if (s.destination) metaParts.push(s.destination);
-        metaParts.push(phaseLabels[s.phase] || s.phase);
+        metaParts.push(stateLabels[s.state] || s.state || '未知');
         metaParts.push(new Date(s.updatedAt).toLocaleString('zh-CN'));
         metaDiv.textContent = metaParts.join(' · ');
         info.appendChild(metaDiv);
@@ -911,7 +999,7 @@
           }
         }
       } else {
-        addBot(`📂 已切换到: ${session?.title || '新旅程'}\n\n当前阶段: ${session?.phase || 'INTENT'}\n${session?.currentDraft ? '方案已生成' : '暂无方案'}`);
+        addBot(`📂 已切换到: ${session?.title || '新旅程'}\n\n当前状态: ${_deriveStateLabel(session)}\n${session?.currentDraft ? '方案已生成' : '暂无方案'}`);
       }
       updateDebugPanel();
     };
@@ -927,7 +1015,7 @@
       if (wasActive) {
         const newSession = agent.session.current;
         chatBody.innerHTML = '';
-        addBot(`📂 已切换到: ${newSession.title || '新旅程'}\n\n当前阶段: ${newSession.phase || 'INTENT'}\n${newSession.currentDraft ? '方案已生成' : '暂无方案'}`);
+        addBot(`📂 已切换到: ${newSession.title || '新旅程'}\n\n当前状态: ${_deriveStateLabel(newSession)}\n${newSession.currentDraft ? '方案已生成' : '暂无方案'}`);
       }
       await renderHistoryList();
       updateDebugPanel();

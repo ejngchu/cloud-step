@@ -1,12 +1,11 @@
 /**
- * Dialog Orchestrator - 对话编排层
+ * Dialog Orchestrator - 对话编排层（派生状态架构）
  *
- * 串联 5 个阶段：
- * 1. 画像收集（intent）
- * 2. 画像固化（intent → profile update）
- * 3. 初稿生成（explorer → LLM 编排 + 真实数据补充）
- * 4. 多源再加工（orchestrator → 调度数据源）
- * 5. 确认/重新生成（orchestrator → compress/reject）
+ * 核心设计：
+ *   - 移除硬编码 phase，状态由 session 数据派生计算（_deriveState）
+ *   - LLM 单点决策（[DECISION] 标记）+ Action 执行器（_executeAction）
+ *   - 状态作为软提示注入 LLM 上下文，不限制 action 执行
+ *   - 按 action 分组处理（轻量级/工具/重量级/流程类）
  *
  * 对外暴露 dialogAsync()，被 main.js 调用
  */
@@ -17,8 +16,17 @@ import * as legacyTools from './tools.js';
 import { Logger } from './logger.js';
 import { _callAPI, _callWithRetry, _extractJson, MAX_OUTPUT_TOKENS } from './llm-client.js';
 
-// 必填关键信息（cities 由 LLM 在 intent 阶段完成抽取/推荐/合理性检查/days 分配）
+// 必填关键信息（cities 由 LLM 完成抽取/推荐/合理性检查/days 分配）
 const REQUIRED_FIELDS = ['destination', 'days', 'people', 'budget', 'startCity', 'transportMode', 'cities'];
+
+// 有效 action 枚举（用于二次校验）
+// 精简原则：代码执行相同的 action 合并
+// - collect_info 涵盖所有"只回复不修改方案"的场景（原 collect_info + none）
+// - modify_plan 涵盖所有"修改方案"的场景（原 modify_plan + modify_multi + merge），通过 adjustment/modifications 字段区分
+const VALID_ACTIONS = [
+  'collect_info', 'generate_plan', 'modify_plan', 'confirmed_modify_plan',
+  'query_data', 'discuss', 'confirm', 'view_plan', 'reject', 'new_trip',
+];
 
 /**
  * 全局 Agent 实例（单例）
@@ -43,7 +51,6 @@ export async function getAgent() {
 export async function resetAgent() {
   if (_agent) {
     _agent.session.newSession();
-    _agent.setRole('intent');
     Logger.info('orchestrator', 'Agent 已重置');
   }
   _agent = null;
@@ -58,312 +65,598 @@ export async function getSession() {
   return agent.session;
 }
 
+// ============================================================
+// 对话主入口（派生状态 + Action 执行器）
+// ============================================================
+
 /**
  * 对话主入口
- * @param {object} options - { message, context?, onProgress? }
+ * @param {object} options - { message, onProgress? }
  * @param {function} options.onProgress - 流式回调，接收中间消息文本
- * @returns {object} { type, reply, action, phase, draft? }
+ * @returns {object} { type, reply, action, state, draft? }
  */
 export async function dialogAsync(options = {}) {
   let { message, onProgress } = options;
-  // onProgress 兜底（v2 修复：避免未传时 TypeError）
   if (typeof onProgress !== 'function') onProgress = () => {};
   const agent = await getAgent();
+  const startTime = Date.now();  // 记录总处理时间，UI 显示给用户
 
-  Logger.info('orchestrator', `dialogAsync 收到消息: "${message?.substring(0, 50)}..."`);
+  // 1. 派生状态（纯计算，不存储）
+  const state = _deriveState(agent.session);
+  Logger.info('orchestrator', `dialogAsync [state=${state}] msg="${message?.substring(0, 50)}..."`);
 
   try {
-    // 软提示的确认处理：上一次提示用户是否新开旅程，现在用户回复了
-    if (agent.session.current._pendingNewTrip) {
-      agent.session.current._pendingNewTrip = false;
-      if (/^(确认新开|新开|确认|是|好的|好)/.test(String(message).trim())) {
-        return await _confirmNewTrip(agent);
-      }
-      // 用户拒绝，正常走原 phase
-      Logger.info('orchestrator', '用户取消新旅程，继续当前会话');
+    // 2. 构造上下文（含状态提示，减少 LLM 元决策负担）
+    const context = _buildContext(agent, message, state);
+
+    // 3. LLM 决策（状态预选参数）
+    const params = _selectParams(state, null);
+    let decision;
+    try {
+      decision = await agent.think(context, params);
+      Logger.info('orchestrator', `LLM 决策 [state=${state} action=${decision.action || '(none)'}]`, {
+        replyLength: decision.reply ? decision.reply.length : 0,
+        replyPreview: decision.reply ? decision.reply.substring(0, 100) : '(empty)',
+        tool: decision.tool || '(none)',
+        hasAdjustment: !!decision.adjustment,
+      });
+    } catch (thinkErr) {
+      Logger.warn('orchestrator', 'LLM 决策失败，使用规则兜底:', thinkErr.message);
+      decision = _fallbackDecision(message, agent.session.draft);
     }
 
-    // 根据当前阶段决定走哪个流程
-    const phase = agent.session.current.phase;
-
-    // 如果标记了待生成，直接进入阶段三
-    if (agent.session.current._pendingGeneration) {
-      agent.session.current._pendingGeneration = false;
-      Logger.info('orchestrator', '检测到待生成标记，进入阶段三');
-      return await _phaseExplorer(agent, message || '', onProgress);
+    // 4. 二次校验：action 无效时走兜底
+    if (!decision.action || !VALID_ACTIONS.includes(decision.action)) {
+      Logger.warn('orchestrator', `action 无效或缺失，回退规则匹配`, { action: decision.action });
+      const ruleDecision = _fallbackDecision(message, agent.session.draft);
+      decision = { ...ruleDecision, reply: decision?.reply || ruleDecision.reply };
     }
 
-    switch (phase) {
-      case 'INTENT':
-        return await _phaseIntent(agent, message);
+    // 5. 执行 action
+    const result = await _executeAction(agent, decision, message, state, onProgress);
+    result.duration = Date.now() - startTime;  // 附加总处理时间（ms），UI 显示给用户
+    return result;
 
-      case 'EXPLORER':
-        return await _phaseExplorer(agent, message, onProgress);
-
-      case 'ORCHESTRATOR':
-        return await _phaseOrchestrator(agent, message, onProgress);
-
-      case 'CONFIRMED':
-        // 已确认，如果用户继续发消息，当作修改
-        agent.session.setPhase('ORCHESTRATOR');
-        return await _phaseOrchestrator(agent, message, onProgress);
-
-      case 'REJECTED':
-        // 重新生成流程
-        return await _phaseReject(agent, message);
-
-      default:
-        return await _phaseIntent(agent, message);
-    }
   } catch (e) {
-    Logger.error('orchestrator', 'dialogAsync 异常', `${e.message} | stack: ${e.stack?.split('\n').slice(0, 5).join(' || ')}`);
-
-    const msg = String(e.message || '');
-    let reply;
-    let errorType = 'error';
-    if (msg.includes('HTTP 429') || msg.includes('Too many requests') || msg.includes('限流')) {
-      reply = '⏳ 服务有点忙，刚才重试了几次还是没挤进去。\n\n你可以：\n1. 等几十秒再试试\n2. 或者点下方"重试"按钮再试一次';
-      errorType = 'rate_limit';
-    } else if (msg.includes('超时') || msg.includes('timeout') || msg.includes('AbortError')) {
-      reply = '⏱️ 生成有点慢，超时了。\n\n方案生成可能需要 30-90 秒，你可以点"重试"再试一次。';
-      errorType = 'timeout';
-    } else if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('网络')) {
-      reply = '🌐 网络连接好像有问题，检查一下网络再试试？';
-      errorType = 'network';
-    } else {
-      reply = `抱歉，出了点问题：${msg}。\n\n你可以点下方"重试"按钮再试一次。`;
-    }
-
-    return {
-      type: 'error',
-      reply,
-      action: errorType,
-      phase: agent?.session?.current?.phase,
-    };
+    Logger.error('orchestrator', `dialogAsync 异常 [state=${state}]`, `${e.message} | stack: ${e.stack?.split('\n').slice(0, 5).join(' || ')}`);
+    const result = _handleError(e, state);
+    result.duration = Date.now() - startTime;
+    return result;
   }
 }
 
 /**
- * 阶段一/二：画像收集
+ * 派生状态（不存储，纯计算）
  *
- * v2 架构：cities 抽取/推荐/合理性检查/days 分配/风格定制 全部由 LLM 在 think() 中完成
- * 代码层不再做任何 cities 处理（_processCities / _regexExtract / _checkCityRationality 已移除）
- * LLM 通过完整对话历史（messages）理解上下文，避免重复询问
+ * 状态：gathering_info / ready_to_generate / plan_ready / confirmed
+ *
+ * @param {object} session - SessionStore 实例
+ * @returns {string}
  */
-async function _phaseIntent(agent, message) {
-  agent.setRole('intent');
-  agent.session.setPhase('INTENT');
+function _deriveState(session) {
+  const cur = session.current;
+  // 已确认归档
+  if (cur.confirmed) return 'confirmed';
+  // 已生成方案
+  if (cur.currentDraft) return 'plan_ready';
+  // 必填项齐全，待生成
+  const missing = _checkMissing(cur.keyDecisions);
+  if (missing.length === 0) return 'ready_to_generate';
+  // 收集信息中
+  return 'gathering_info';
+}
 
-  let currentMessage = message;
-  let toolResults = [];
-  const MAX_TOOL_ROUNDS = 3;
+/**
+ * 构造完整上下文（含状态提示）
+ *
+ * 将派生状态、当前方案、审核结果、讨论内容、用户消息组装为完整上下文
+ *
+ * @param {object} agent - Agent 实例
+ * @param {string} message - 用户消息
+ * @param {string} state - 派生状态
+ * @returns {string} 组合后的上下文文本
+ */
+function _buildContext(agent, message, state) {
+  const parts = [];
 
-  // 多轮工具调用循环
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    // 构造带工具结果的消息
-    let userMsg = currentMessage;
-    if (toolResults.length > 0) {
-      userMsg = currentMessage + '\n\n' +
-        '（以下是你刚才调用工具的结果，请根据真实数据回复用户）\n' +
-        toolResults.map(r => `【${r.tool}】\n${JSON.stringify(r.data, null, 2)}`).join('\n\n');
-    }
+  // 状态提示（减少 LLM 元决策负担）
+  // 注意：view_plan 的触发条件在所有状态都适用——用户说"展示/查看/看看/显示方案"时，
+  //   如果上下文中有"当前方案"段落 → 选 view_plan
+  //   如果没有"当前方案"段落 → 选 collect_info 告知用户还没有方案
+  //   绝对不要在有方案时选 generate_plan 重新生成
+  const stateHints = {
+    gathering_info:    '当前进度：需求收集中。推荐 action: collect_info / query_data',
+    ready_to_generate: '当前进度：需求已确认，待生成方案。推荐 action: generate_plan / collect_info（继续确认）',
+    plan_ready:        '当前进度：已生成方案。推荐 action: modify_plan / discuss / view_plan / confirm / reject / query_data。重要：用户说"展示/查看/看看/显示方案"时必须选 view_plan，绝对不要选 generate_plan！',
+    confirmed:         '当前进度：方案已确认。推荐 action: new_trip',
+  };
+  parts.push(`# ${stateHints[state] || ''}`);
 
-    // 调用 LLM 分析意图（temperature 0.6 增加灵活性，避免过度确定）
-    const result = await agent.think(userMsg, { maxTokens: 2500, temperature: 0.6 });
+  // 当前方案（如果有）
+  if (agent.session.draft) {
+    parts.push(`# 当前方案\n${agent.session.draft}`);
+  }
 
-    // 检查是否有工具调用
-    const toolCalls = result.tool_calls || [];
-    if (toolCalls.length > 0) {
-      Logger.info('orchestrator', `intent 阶段调用 ${toolCalls.length} 个工具`,
-        toolCalls.map(t => t.tool).join(', '));
+  // 审核结果（如果有，帮助理解用户基于审核建议的回复）
+  const reviewResult = agent.session.current._reviewResult;
+  if (reviewResult && reviewResult.success) {
+    parts.push(`# 方案审核结果（上一轮给出的审核建议）\n${JSON.stringify({
+      overallScore: reviewResult.overallScore,
+      issues: reviewResult.issues || [],
+      suggestions: reviewResult.suggestions || [],
+      summary: reviewResult.summary || '',
+    }, null, 2)}`);
+  }
 
-      // 执行工具调用
-      toolResults = [];
-      for (const call of toolCalls) {
-        try {
-          const toolResult = await _executeIntentTool(call.tool, call.params);
-          toolResults.push({
-            tool: call.tool,
-            success: toolResult.success,
-            data: toolResult.data,
-            error: toolResult.error
-          });
-        } catch (e) {
-          toolResults.push({
-            tool: call.tool,
-            success: false,
-            error: e.message
-          });
-        }
-      }
+  // 上一轮讨论（如果有，供 merge 判断）
+  const lastDiscussion = agent.session.current._lastDiscussion;
+  if (lastDiscussion) {
+    parts.push(`# 上一轮讨论内容\n用户: ${lastDiscussion.userMessage}\nAI: ${lastDiscussion.aiReply}`);
+  }
 
-      // 记录本轮回复（告诉用户正在查询）
-      if (result.reply && round === 0) {
-        agent.session.addRound(currentMessage, result.reply, result.decisions || {});
-      }
+  // 用户消息
+  parts.push(`# 用户消息\n${message}`);
 
-      // 继续下一轮，把工具结果喂给 LLM
-      continue;
-    }
+  return parts.join('\n\n');
+}
 
-    // 没有工具调用，正常处理
-    // v2 架构：完全信任 LLM 的抽取结果，不再做正则兜底（避免覆盖 LLM 的正确判断）
-    const decisions = result.decisions || {};
+/**
+ * 参数预选（状态基础 + action 覆盖）
+ *
+ * @param {string} state - 派生状态
+ * @param {string|null} action - action 类型（可选，用于覆盖参数）
+ * @returns {object} { temperature, maxTokens, timeoutMs }
+ */
+function _selectParams(state, action) {
+  const STATE_PARAMS = {
+    gathering_info:    { temperature: 0.6, maxTokens: 16000, timeoutMs: 180000 },
+    ready_to_generate: { temperature: 0.4, maxTokens: 16000, timeoutMs: 180000 },
+    plan_ready:        { temperature: 0.3, maxTokens: 16000, timeoutMs: 180000 },
+    confirmed:         { temperature: 0.5, maxTokens: 16000, timeoutMs: 180000 },
+  };
+  const ACTION_PARAMS = {
+    generate_plan: { temperature: 0.4, maxTokens: 16000, timeoutMs: 300000 },
+    modify_plan:   { temperature: 0.3, maxTokens: 16000, timeoutMs: 180000 },
+  };
+  const base = STATE_PARAMS[state] || STATE_PARAMS.gathering_info;
+  const override = action ? ACTION_PARAMS[action] : null;
+  return { ...base, ...(override || {}) };
+}
 
-    // ===== 调试日志 =====
-    Logger.info('orchestrator', `intent LLM 返回 [round ${round}]`, {
-      replyLength: (result.reply || '').length,
-      replyPreview: (result.reply || '').substring(0, 80),
-      decisions: JSON.stringify(decisions).substring(0, 200),
-      confirmedByUser: result.confirmedByUser,
-      readyForPhase3: result.readyForPhase3,
-      needsConfirmation: result.needsConfirmation,
+// ============================================================
+// Action 执行器（统一路由器，按 action 分组）
+// ============================================================
+
+/**
+ * 执行 action（统一路由器）
+ *
+ * 按 action 复杂度分组，共享错误处理逻辑：
+ * - 轻量级（collect_info / discuss / view_plan）
+ * - 工具调用（query_data）
+ * - 重量级（generate_plan / modify_plan）
+ * - 流程类（confirm / reject / new_trip）
+ *
+ * @param {object} agent - Agent 实例
+ * @param {object} decision - LLM 决策结果
+ * @param {string} message - 用户原始消息
+ * @param {string} state - 派生状态
+ * @param {function} onProgress - 进度回调
+ * @returns {object} { type, reply, action, state, draft? }
+ */
+async function _executeAction(agent, decision, message, state, onProgress) {
+  const { action } = decision;
+
+  if (['collect_info', 'discuss', 'view_plan'].includes(action)) {
+    return _handleLightAction(agent, decision, message, state);
+  }
+  if (action === 'query_data') {
+    return await _handleQueryData(agent, decision, message, state);
+  }
+  if (['generate_plan', 'modify_plan', 'confirmed_modify_plan'].includes(action)) {
+    return await _handleHeavyAction(agent, decision, message, state, onProgress);
+  }
+  if (['confirm', 'reject', 'new_trip'].includes(action)) {
+    return await _handleFlowAction(agent, decision, message, state, onProgress);
+  }
+
+  Logger.warn('orchestrator', `未知 action: ${action}，走 discuss 兜底`);
+  return _handleLightAction(agent, { ...decision, action: 'discuss' }, message, state);
+}
+
+/**
+ * 轻量级 action 处理（collect_info / discuss / view_plan）
+ * 只回复不修改方案
+ */
+function _handleLightAction(agent, decision, message, state) {
+  const { action, reply, decisions } = decision;
+
+  // 记录本轮（含状态快照，便于回溯调试）
+  agent.session.addRound(message, reply || '', decisions || {}, { state, action });
+
+  // view_plan：返回当前方案（reply 简短，方案由 draft 字段展示）
+  if (action === 'view_plan') {
+    const currentDraft = agent.session.draft;
+
+    // 诊断日志：记录 draft 实际状态（查明为何有时不显示方案内容）
+    //   - draftLength: 0 说明 currentDraft 为空（状态不一致）
+    //   - draftPreview: 前 100 字符（确认内容是否正确）
+    //   - sessionId: 确认是否读对了 session
+    Logger.info('orchestrator', `view_plan 诊断`, {
+      sessionId: agent.session.current?.id,
+      draftLength: currentDraft?.length || 0,
+      draftPreview: currentDraft ? currentDraft.substring(0, 100) : '(empty)',
+      replyLength: (reply || '').length,
     });
-    // ====================
 
-    agent.session.addRound(currentMessage, result.reply || '', decisions);
-
-    // 检查是否所有必填项已收集（cities 也作为必填项，由 LLM 负责输出）
-    const missing = _checkMissing(agent.session.decisions);
-
-    // ===== 调试日志 =====
-    Logger.info('orchestrator', `_checkMissing 结果: [${missing.join(', ')}]`);
-    // ====================
-
-    // 用户已确认需求，先返回提示（告诉用户需要等多久），不立即生成
-    // 下一轮对话（UI自动触发）再实际生成方案
-    if (result.confirmedByUser === true || (result.readyForPhase3 === true && result.needsConfirmation !== true)) {
-      Logger.info('orchestrator', '需求已确认，返回生成提示，下一轮进入阶段三');
-
-      // 阶段二：更新画像（后台异步，不阻塞返回）
-      agent.profile.updateFromSession(agent.session, (prompt) =>
-        agent.chat(prompt, { maxTokens: 3000, timeoutMs: 90000 })
-      ).catch(e => Logger.warn('orchestrator', '画像更新失败（不影响生成）:', e.message));
-
-      // 标记为待生成状态，下一轮进入阶段三
-      agent.session.current._pendingGeneration = true;
-
-      return {
-        type: 'ready_to_generate',
-        reply: result.reply || '好的，马上为你生成方案～',
-        action: 'generate',
-        phase: 'INTENT',
-        missing: [],
-      };
+    // Guard：reply 过长（>200 字符）说明 LLM 把方案写在了 reply 里（违反 prompt 规则）
+    //   截短为简短引导语，方案由 draft 字段走 addDraftWithCopy 展示（可折叠）
+    //   避免方案被 addBot 显示为不可折叠的纯文本
+    let finalReply = reply || '这是当前的方案：';
+    if (finalReply.length > 200) {
+      Logger.warn('orchestrator', `view_plan: reply 过长（${finalReply.length}字符），LLM 可能将方案写在了 reply，已截短`);
+      finalReply = '这是当前的方案：';
     }
 
-    // 还有缺失项，或正在确认需求 → 继续追问/确认
     return {
-      type: 'reply',
-      reply: result.reply || '我没太听清，能再说一下吗？',
-      action: result.needsConfirmation ? 'confirm' : 'ask',
-      phase: 'INTENT',
-      missing,
+      type: 'draft',
+      reply: finalReply,
+      draft: currentDraft,
+      action: 'view_plan',
+      state,
     };
   }
 
-  // 超过最大工具轮次，直接返回当前状态
-  const missing = _checkMissing(agent.session.decisions);
+  // discuss：记录讨论内容，等待用户确认后 modify_plan 合并
+  // 不返回 draft（方案未变，避免 UI 重复显示方案）
+  if (action === 'discuss') {
+    let finalReply = reply;
+    // discuss 的 reply 必须有实质建议（不能只是"好的，我帮你调整～"）
+    // 检测：reply 太短（<30字符）或没有给出具体选项/分析
+    const hasSubstance = finalReply && finalReply.trim().length >= 30 &&
+      (/\d[.、)]/.test(finalReply) || finalReply.includes('建议') || finalReply.includes('选项') ||
+       finalReply.includes('推荐') || finalReply.includes('可以') || finalReply.includes('你看'));
+    if (!hasSubstance) {
+      finalReply = `你提的需求我理解了。让我分析一下，给你几个建议：\n\n1. 保持原方案不变\n2. 根据你的需求稍作调整\n\n你觉得哪个合适？或者有更具体的想法可以直接告诉我，说「就这样改」我就执行。`;
+    }
+    agent.session.current._lastDiscussion = {
+      userMessage: message,
+      aiReply: finalReply,
+      timestamp: Date.now(),
+    };
+    Logger.info('orchestrator', '讨论模式：只回复不修改方案，等待用户确认合并');
+    return {
+      type: 'reply',
+      reply: finalReply,
+      action: 'discuss',
+      state,
+    };
+  }
+
+  // collect_info：回复用户（含信息收集、纯咨询等所有不修改方案的场景）
   return {
     type: 'reply',
-    reply: '查了一下，信息有点多。你倾向哪种出行方式呢？我好继续给你做方案。',
+    reply: reply || '好的，我知道了。',
     action: 'ask',
-    phase: 'INTENT',
-    missing,
+    state,
   };
 }
 
 /**
- * 执行 intent 阶段的工具调用
+ * 工具调用处理（query_data）
+ * 执行工具查询，返回结果（不修改方案）
  */
-async function _executeIntentTool(toolName, params) {
-  switch (toolName) {
-    case 'searchTrain': {
-      const res = await flyaiTools.searchTrain(params.from, params.to, params.date || '');
-      if (!res.success) return { success: false, error: res.error };
-      const trains = res.data.options?.slice(0, 5) || [];
-      return {
-        success: true,
-        data: {
-          trains: trains.map(t => ({
-            车次: t.trainNo || '未知',
-            出发: t.departureStation + ' ' + (t.departureTime?.substring?.(11, 16) || ''),
-            到达: t.arrivalStation + ' ' + (t.arrivalTime?.substring?.(11, 16) || ''),
-            时长: t.durationHours ? t.durationHours.toFixed(1) + '小时' : '未知',
-            价格: t.price ? '¥' + t.price : '未知',
-            座位: t.seatType || ''
-          }))
-        }
-      };
-    }
-    case 'searchFlight': {
-      const res = await flyaiTools.searchFlight(params.from, params.to, params.date || '');
-      if (!res.success) return { success: false, error: res.error };
-      const flights = res.data.options?.slice(0, 5) || [];
-      return {
-        success: true,
-        data: {
-          flights: flights.map(f => ({
-            航班: f.flightNo || f.transportName || '未知',
-            出发: f.departureStation + ' ' + (f.departureTime?.substring?.(11, 16) || ''),
-            到达: f.arrivalStation + ' ' + (f.arrivalTime?.substring?.(11, 16) || ''),
-            时长: f.durationHours ? f.durationHours.toFixed(1) + '小时' : '未知',
-            价格: f.price ? '¥' + f.price : '未知',
-            舱位: f.seatType || ''
-          }))
-        }
-      };
-    }
-    case 'searchPOI': {
-      const res = await flyaiTools.searchPOI(params.city, { keyword: params.keyword || '' });
-      if (!res.success) return { success: false, error: res.error };
-      const pois = res.data.pois?.slice(0, 5) || [];
-      return {
-        success: true,
-        data: {
-          pois: pois.map(p => ({
-            名称: p.name || '未知',
-            门票: p.ticketPriceText || '免费',
-            地址: p.address || '',
-            简介: p.description || ''
-          }))
-        }
-      };
-    }
-    default:
-      return { success: false, error: `未知工具: ${toolName}` };
+async function _handleQueryData(agent, decision, message, state) {
+  const { tool, params, reply } = decision;
+
+  if (!tool) {
+    Logger.warn('orchestrator', 'query_data 未指定 tool，走 discuss');
+    return _handleLightAction(agent, { ...decision, action: 'discuss' }, message, state);
+  }
+
+  try {
+    const toolResult = await _executeIntentTool(tool, params || {});
+    agent.session.addRound(message, reply || '', {}, { state, action: 'query_data', tool });
+
+    return {
+      type: 'reply',
+      reply: reply || '查到了一些信息～',
+      action: 'query_data',
+      toolResult,
+      state,
+    };
+  } catch (e) {
+    Logger.error('orchestrator', `[state=${state}] 工具调用失败`, e.message);
+    return {
+      type: 'reply',
+      reply: `查询出了点问题：${e.message}。要不换个方式试试？`,
+      action: 'error',
+      state,
+    };
   }
 }
 
 /**
- * 阶段三：初稿生成（v4 架构：LLM 规划 → 真实数据验证 → LLM 整合）
+ * 重量级 action 处理（generate_plan / modify_plan）
  *
- * 流程：
- *   1. 基于 decisions.cities 生成单城市段
- *   2. LLM 生成整体规划（交通框架/景点选择/行程顺序/住宿策略/预算分配）
- *   3. 用 FlyAI/高德验证规划中的每个细节点（精准查询，不再机械查全部）
- *   4. LLM 整合规划+真实数据，并验证符合用户需求/预算
- *
- * v4 改进（相对 v3）：
- *   - 先规划再查询：LLM 先有全局视角，避免无目标查询
- *   - 有目标的验证：根据规划中的具体细节做精准查询
- *   - 需求验证闭环：整合后 LLM 回头验证目的地/天数/预算/场景/交通
- *   - 风险提示前置：规划阶段识别高反/山路等风险
- *
- * 降级链路：
- *   - 整体规划失败 → 降级到 v3 流程（_fetchRealDataForPlan + _llmComposeFullPlan）
- *   - LLM 整合失败 → 降级到 _llmGenerateOnly
- *   - 真实数据查询全部失败 → source 标记为 llm_only
+ * modify_plan 统一处理三种修改场景（通过 decision 字段区分）：
+ *   1. 单点修改：有 tool + params + adjustment
+ *   2. 多点修改：有 modifications 数组
+ *   3. 合并讨论：无上述字段但有 _lastDiscussion（系统自动注入讨论上下文）
+ * 三种场景最终都调用 _executeLlmAdjust，把完整信息给 LLM 整合更新
  */
-async function _phaseExplorer(agent, message, onProgress) {
-  agent.setRole('explorer');
-  agent.session.setPhase('EXPLORER');
+async function _handleHeavyAction(agent, decision, message, state, onProgress) {
+  const { action } = decision;
 
-  const decisions = agent.session.decisions;
+  // 生成方案（独立流程）
+  if (action === 'generate_plan') {
+    return await _generatePlan(agent, decision, message, state, onProgress);
+  }
 
-  if (onProgress) onProgress('正在分析你的行程路线...');
+  // ============================================================
+  // modify_plan / confirmed_modify_plan 双阶段修改流程
+  // ============================================================
+  //
+  // modify_plan（第一阶段：准备 + 建议）：
+  //   1. 执行 tool 调用（查车次/景点/酒店等真实数据）
+  //   2. 把工具结果 + 用户需求交给 LLM 整合成"修改建议"
+  //   3. 把建议存入 _pendingModification，返回给用户确认
+  //   4. 不修改方案
+  //
+  // confirmed_modify_plan（第二阶段：真正修改）：
+  //   1. 取出 _pendingModification（包含第一次的 toolData + 用户需求 + 建议）
+  //   2. 调用 _executeLlmAdjust 真正修改方案
+  //   3. 更新 draft
 
-  // ========== 第 1 步：基于 cities 数组生成单城市段 ==========
+  if (action === 'modify_plan') {
+    return await _handleModifyPlanPropose(agent, decision, message, state, onProgress);
+  }
+
+  if (action === 'confirmed_modify_plan') {
+    return await _handleModifyPlanConfirm(agent, decision, message, state, onProgress);
+  }
+
+  // 兜底（不应该到这里）
+  Logger.warn('orchestrator', `_handleHeavyAction 未知 action: ${action}`);
+  return {
+    type: 'reply',
+    reply: '抱歉，处理出错了，请重试。',
+    action: 'error',
+    state,
+  };
+}
+
+/**
+ * modify_plan 第一阶段：执行 tool + 整合建议 + 等待用户确认（不修改方案）
+ *
+ * 步骤：
+ *   1. 执行 tool 调用（如有）
+ *   2. 把工具结果 + 用户需求交给 LLM 整合成建议
+ *   3. 存入 _pendingModification
+ *   4. 返回建议给用户确认
+ */
+async function _handleModifyPlanPropose(agent, decision, message, state, onProgress) {
+  const { tool, params, adjustment, modifications } = decision;
+  const toolData = [];
+
+  Logger.info('orchestrator', 'modify_plan 进入 Propose 阶段', {
+    tool: tool || '(none)',
+    hasAdjustment: !!adjustment,
+    hasModifications: Array.isArray(modifications) ? modifications.length : 0,
+    adjustmentPreview: (adjustment || '').substring(0, 100),
+  });
+
+  // 执行 tool 调用（场景 A/B 共用）
+  // 场景 A：多点修改
+  if (Array.isArray(modifications) && modifications.length > 0) {
+    if (onProgress) onProgress(`正在查询 ${modifications.length} 个修改点的数据...`);
+    for (const mod of modifications) {
+      const modSource = mod.data_source || mod.tool;
+      if (modSource && modSource !== 'llm_internal') {
+        try {
+          const result = await _executeIntentTool(modSource, mod.query_params || {});
+          if (result.success) {
+            toolData.push({ description: mod.description, data_source: modSource, data: result.data });
+            const summary = _formatToolResult(result.data, modSource);
+            if (onProgress && summary) onProgress(`${mod.description || ''} 查到了！${summary}`);
+          }
+        } catch (e) {
+          Logger.warn('orchestrator', `工具 ${modSource} 失败`, e.message);
+        }
+      }
+    }
+  }
+  // 场景 B：单点修改
+  else if (tool && tool !== 'llm_internal') {
+    if (onProgress) onProgress(`正在查询 ${tool}...`);
+    try {
+      const result = await _executeIntentTool(tool, params || {});
+      if (result.success) {
+        toolData.push({ description: adjustment || '', data_source: tool, data: result.data });
+        const summary = _formatToolResult(result.data, tool);
+        if (onProgress && summary) onProgress(`查到了！${summary}`);
+      }
+    } catch (e) {
+      Logger.warn('orchestrator', `工具 ${tool} 失败`, e.message);
+    }
+  }
+
+  // 构造 adjustment 文本（用于 _llmPropose 和后续 confirmed_modify_plan）
+  let adjustmentText = adjustment || '';
+  if (Array.isArray(modifications) && modifications.length > 0) {
+    adjustmentText = modifications
+      .map(m => m.description || m.query_params?.adjustment || '')
+      .filter(s => s).join('\n');
+  }
+  // 场景 C：合并讨论
+  if (!adjustmentText && !modifications) {
+    const lastDiscussion = agent.session.current._lastDiscussion;
+    if (lastDiscussion) {
+      adjustmentText = `# 讨论上下文\n用户提出：${lastDiscussion.userMessage}\n\nAI 给出的建议：\n${lastDiscussion.aiReply}`;
+    }
+  }
+  // 兜底
+  if (!adjustmentText) adjustmentText = message;
+
+  // 调用 LLM 整合建议（不修改方案）
+  if (onProgress) onProgress('正在整合修改建议...');
+  let proposeResult;
+  try {
+    proposeResult = await agent._llmPropose({
+      query_params: { adjustment: adjustmentText },
+      toolData,
+    });
+    Logger.info('orchestrator', '_llmPropose 完成', {
+      success: proposeResult.success,
+      dataLength: proposeResult.data ? proposeResult.data.length : 0,
+      dataPreview: proposeResult.data ? proposeResult.data.substring(0, 200) : '(empty)',
+    });
+  } catch (e) {
+    Logger.error('orchestrator', '_llmPropose 调用失败', e.message);
+    proposeResult = { success: false, data: `抱歉，整合建议时出错了：${e.message}` };
+  }
+
+  const proposal = proposeResult.success ? proposeResult.data : '抱歉，整合建议时出错了，请重试。';
+
+  // 存入 _pendingModification（供 confirmed_modify_plan 使用）
+  agent.session.current._pendingModification = {
+    adjustment: adjustmentText,
+    toolData,
+    proposal,
+    message,  // 用户原始消息
+    timestamp: Date.now(),
+  };
+
+  // 记录本轮（addRound 但不 setDraft）
+  agent.session.addRound(message, proposal, {}, { state, action: 'modify_plan' });
+
+  Logger.info('orchestrator', 'modify_plan 建议：展示给用户确认，等待 confirmed_modify_plan');
+  return {
+    type: 'reply',
+    reply: proposal,
+    action: 'modify_plan',
+    state,
+  };
+}
+
+/**
+ * confirmed_modify_plan 第二阶段：用户确认后，真正修改方案
+ *
+ * 取出 _pendingModification（包含第一次的 toolData + 用户需求），
+ * 调用 _executeLlmAdjust 真正修改方案。
+ */
+async function _handleModifyPlanConfirm(agent, decision, message, state, onProgress) {
+  const pending = agent.session.current._pendingModification;
+
+  // 优先使用 pending（modify_plan 第一阶段保存的完整信息）
+  if (pending) {
+    agent.session.current._pendingModification = null;
+    Logger.info('orchestrator', '用户已确认修改（来自 modify_plan），开始执行方案调整');
+    return await _executeLlmAdjust(
+      agent,
+      decision,
+      pending.adjustment,
+      pending.message || message,
+      state,
+      onProgress,
+      pending.toolData || []
+    );
+  }
+
+  // 没有 _pendingModification（用户从 discuss 直接确认，或 LLM 跳过了 modify_plan）
+  // 此时用 decision 中的 adjustment + 上下文中的讨论内容直接执行修改
+  Logger.info('orchestrator', 'confirmed_modify_plan 但没有 _pendingModification，用 decision 中的 adjustment 直接执行');
+
+  // 构造 adjustment：优先用 decision.adjustment，其次用 _lastDiscussion，最后从历史对话提取
+  let adjustmentText = decision.adjustment || '';
+  if (!adjustmentText) {
+    const lastDiscussion = agent.session.current._lastDiscussion;
+    if (lastDiscussion) {
+      adjustmentText = `# 讨论上下文\n用户提出：${lastDiscussion.userMessage}\n\nAI 给出的建议：\n${lastDiscussion.aiReply}\n\n用户确认：${message}`;
+      agent.session.current._lastDiscussion = null;
+    } else {
+      // 兜底：从最近 3 轮对话中提取修改相关上下文（防止 LLM 漏输出 adjustment）
+      const rounds = agent.session.current?.rounds || [];
+      const recentRounds = rounds.slice(-3);
+      if (recentRounds.length >= 2) {
+        const contextParts = recentRounds.map(r => {
+          const userMsg = r.user || '';
+          const aiMsg = r.ai || '';
+          return `用户：${userMsg}\n\nAI：${aiMsg}`;
+        });
+        adjustmentText = `# 最近对话上下文（供参考）\n${contextParts.join('\n\n---\n\n')}\n\n# 用户确认\n${message}`;
+        Logger.info('orchestrator', 'confirmed_modify_plan 无 adjustment 无 _lastDiscussion，从历史对话提取上下文', {
+          roundsUsed: recentRounds.length,
+          adjustmentLength: adjustmentText.length,
+        });
+      } else {
+        adjustmentText = message;
+      }
+    }
+  }
+
+  return await _executeLlmAdjust(
+    agent,
+    decision,
+    adjustmentText,
+    message,
+    state,
+    onProgress,
+    []
+  );
+}
+
+/**
+ * 生成方案（复用原 _phaseExplorer 的纯函数链路）
+ *
+ * 流程：LLM 整体规划 → 真实数据验证 → LLM 整合 → 需求验证
+ * 降级：整体规划失败 → v3 流程（查数据+编排）；整合失败 → 纯 LLM 生成
+ *
+ * @param {object} agent - Agent 实例
+ * @param {object} decision - LLM 决策（含 decisions 最终需求）
+ * @param {string} message - 用户消息
+ * @param {string} state - 派生状态（调用时为 ready_to_generate）
+ * @param {function} onProgress - 进度回调
+ * @returns {object} { type: 'draft', reply, draft, action, source, state }
+ */
+async function _generatePlan(agent, decision, message, state, onProgress) {
+  const startTime = Date.now();
+  const stages = [
+    { name: '分析行程路线', percent: 5, dots: [true, false, false, false, false] },
+    { name: 'AI 规划整体框架', percent: 30, dots: [true, true, false, false, false] },
+    { name: '查询真实数据', percent: 55, dots: [true, true, true, false, false] },
+    { name: 'AI 整合验证方案', percent: 85, dots: [true, true, true, true, false] },
+    { name: '完成', percent: 100, dots: [true, true, true, true, true] },
+  ];
+  
+  function _updateProgress(stageIdx, detail = '') {
+    const stage = stages[stageIdx];
+    const elapsed = Date.now() - startTime;
+
+    // 时间估算：基于已耗时间 + 当前 percent 推算总时间
+    let timeRemaining = '--';
+    if (stageIdx > 0 && stage.percent > 0) {
+      const estimatedTotal = elapsed / stage.percent * 100;
+      const estimatedRemaining = estimatedTotal - elapsed;
+      if (estimatedRemaining > 3000) {
+        timeRemaining = estimatedRemaining < 60000
+          ? `${Math.round(estimatedRemaining / 1000)}秒`
+          : `${Math.round(estimatedRemaining / 60000)}分钟`;
+      }
+    }
+
+    if (onProgress) {
+      onProgress({
+        stage: stage.name + (detail ? ` - ${detail}` : ''),
+        percent: stage.percent,
+        timeRemaining,
+        dots: stage.dots,
+      });
+    }
+  }
+
+  const decisions = { ...agent.session.decisions, ...(decision.decisions || {}) };
+
+  _updateProgress(0, '分析城市与天数');
   let segments = _buildSegmentsFromCities(decisions);
   if (!segments || segments.length === 0) {
     Logger.warn('orchestrator', 'cities 为空，使用 destination 作为单城市兜底');
@@ -378,8 +671,7 @@ async function _phaseExplorer(agent, message, onProgress) {
   }
   Logger.info('orchestrator', `行程拆分为 ${segments.length} 段`, segments);
 
-  // ========== 第 2 步：LLM 生成整体规划 ==========
-  if (onProgress) onProgress('AI 正在规划整体行程框架...');
+  _updateProgress(1, '正在构思整体框架...');
   let plan;
   try {
     plan = await _llmGenerateOverallPlan(decisions, segments);
@@ -389,37 +681,50 @@ async function _phaseExplorer(agent, message, onProgress) {
       accommodations: plan.accommodationStrategy?.length || 0,
     });
   } catch (e) {
-    Logger.error('orchestrator', '整体规划生成失败，降级到 v3 流程', e.message);
-    // 降级：直接走 v3 的查数据+编排
+    Logger.error('orchestrator', '整体规划失败，降级到 v3 流程', e.message);
+    _updateProgress(2, '降级：查询真实数据...');
     const realData = await _fetchRealDataForPlan(segments, decisions, onProgress);
     let finalDraft;
     let source = 'llm_with_real_data';
     let failed = false;
     try {
+      _updateProgress(3, '降级：AI 编排方案...');
       finalDraft = await _llmComposeFullPlan(decisions, segments, realData, onProgress);
     } catch (e2) {
-      finalDraft = await _llmGenerateOnly(decisions, realData);
-      source = 'llm_only';
-      failed = true;
+      try {
+        _updateProgress(3, '降级：基础模式生成...');
+        finalDraft = await _llmGenerateOnly(decisions, realData);
+        source = 'llm_only';
+        failed = true;
+      } catch (e3) {
+        Logger.error('orchestrator', '所有方案生成路径都失败', e3.message);
+        agent.session.addRound(message, '方案生成失败', decision.decisions || {}, { state, action: 'generate_plan', source: 'failed' });
+        return {
+          type: 'error',
+          reply: '⚠️ 方案生成失败了，可能是网络较慢或请求超时。可以点击重试，或把需求拆简单一点再试。',
+          action: 'error',
+          state,
+        };
+      }
     }
+    _updateProgress(4);
     agent.session.setDraft(finalDraft);
-    agent.session.setPhase('ORCHESTRATOR');
+    agent.session.addRound(message, decision.reply || '方案生成好了！', decision.decisions || {}, { state, action: 'generate_plan', source });
+
     return {
       type: 'draft',
       reply: failed ? '⚠️ AI 编排遇到问题，已用基础模式生成。' : '✅ 方案生成好了！看看有什么想调整的？',
       draft: finalDraft,
-      action: 'draft',
-      phase: 'EXPLORER',
+      action: 'generate_plan',
       source,
+      state: 'plan_ready',
     };
   }
 
-  // ========== 第 3 步：用真实数据验证规划细节 ==========
-  if (onProgress) onProgress('正在查询交通、景点、酒店的真实信息...');
+  _updateProgress(2, `查询 ${segments.length} 个城市的数据...`);
   const verifiedData = await _verifyPlanWithRealData(plan, decisions, onProgress);
 
-  // ========== 第 4 步：LLM 整合 + 需求验证 ==========
-  if (onProgress) onProgress('AI 正在整合完整方案并验证需求...');
+  _updateProgress(3, '整合方案并验证需求...');
   let finalDraft;
   let source = 'llm_with_real_data';
   let llmIntegrateFailed = false;
@@ -427,23 +732,21 @@ async function _phaseExplorer(agent, message, onProgress) {
     finalDraft = await _llmIntegrateAndValidate(decisions, plan, verifiedData, segments, onProgress);
   } catch (e) {
     Logger.error('orchestrator', 'LLM 整合失败，降级到纯 LLM 生成', e.message);
-    // Bug C1 修复：适配 v4 verifiedData 到 _llmGenerateOnly 期望的 realData 结构
+    _updateProgress(3, '降级：纯 AI 生成方案...');
     const adaptedRealData = {
-      transport: verifiedData.transportVerified || [],
-      hotel: verifiedData.accommodationsVerified || [],
-      poi: verifiedData.attractionsVerified || [],
-      errors: verifiedData.errors || [],
+      transport: verifiedData?.transportVerified || [],
+      hotel: verifiedData?.accommodationsVerified || [],
+      poi: verifiedData?.attractionsVerified || [],
+      errors: verifiedData?.errors || [],
     };
     finalDraft = await _llmGenerateOnly(decisions, adaptedRealData);
     source = 'llm_only';
     llmIntegrateFailed = true;
   }
 
+  _updateProgress(4);
   agent.session.setDraft(finalDraft);
-  agent.session.setPhase('ORCHESTRATOR');
 
-  // Bug M2 修复：replyText 需准确反映 v4 四种场景，避免"整合成功但无真实数据"时误导
-  // 判断真实数据是否全部失败（容错：verifiedData 可能为 undefined）
   const hasRealData = (verifiedData?.transportVerified?.length || 0) > 0 ||
                       (verifiedData?.attractionsVerified?.length || 0) > 0 ||
                       (verifiedData?.accommodationsVerified?.length || 0) > 0;
@@ -451,33 +754,339 @@ async function _phaseExplorer(agent, message, onProgress) {
 
   let replyText;
   if (llmIntegrateFailed) {
-    // 场景 A：LLM 整合失败，降级到 _llmGenerateOnly
     replyText = '⚠️ AI 整合过程遇到问题，已用基础模式生成方案。看看有什么想调整的？';
   } else if (source === 'llm_with_real_data') {
-    // 场景 B：完整 v4 流程成功（规划 + 验证 + 整合）
     replyText = '✅ 方案生成好了！AI 先规划整体框架，再用飞猪/高德真实数据验证每个细节，最后整合并校验符合你的需求与预算。\n\n看看有什么想调整的？比如换酒店、加景点、改时间都可以跟我说。';
   } else {
-    // 场景 C：整合成功但真实数据全部失败（仍基于 LLM 整体规划，但价格/班次为 AI 估算）
     replyText = '⚠️ 真实数据查询全部失败，方案基于 AI 整体规划生成，价格/班次等可能为 AI 估算。\n\n看看有什么想调整的？';
   }
+
+  agent.session.addRound(message, replyText, decision.decisions || {}, { state, action: 'generate_plan', source });
+  agent.session.current._reviewResult = null;
 
   return {
     type: 'draft',
     reply: replyText,
     draft: finalDraft,
-    action: 'draft',
-    phase: 'EXPLORER',
+    action: 'generate_plan',
     source,
+    state: 'plan_ready',
   };
 }
 
 /**
+ * 执行 LLM 调整（复用 agent._llmAdjust，支持 toolData 真实数据注入）
+ *
+ * 设计说明：
+ *   - think() 和 _llmAdjust 是两次独立的 LLM 调用
+ *   - think() 的 reply 是给用户看的自然语言回复（含分析、选项、建议）
+ *   - _llmAdjust 只接收 adjustment（明确的修改指令），不看 think() 的 reply
+ *   - 避免把 think() 的自然语言回复注入 adjustment，否则 _llmAdjust 会误以为
+ *     自己已经完成了调整，只输出简短确认而不输出完整方案
+ *
+ * @param {object} agent - Agent 实例
+ * @param {object} decision - LLM 决策（含 reply/adjustment）
+ * @param {string} adjustment - 修改意见文本（明确的修改指令）
+ * @param {string} message - 用户原始消息
+ * @param {string} state - 派生状态
+ * @param {function} onProgress - 进度回调
+ * @param {Array} toolData - 工具查询的真实数据数组
+ * @returns {object} { type, reply, draft?, action, state }
+ */
+async function _executeLlmAdjust(agent, decision, adjustment, message, state, onProgress, toolData) {
+  const startTime = Date.now();
+  const stages = [
+    { name: '分析修改需求', percent: 10, dots: [true, false, false, false] },
+    { name: 'AI 整合方案', percent: 70, dots: [true, true, true, false] },
+    { name: '完成', percent: 100, dots: [true, true, true, true] },
+  ];
+  
+  function _updateProgress(stageIdx, detail = '') {
+    const stage = stages[stageIdx];
+    const elapsed = Date.now() - startTime;
+
+    // 时间估算：基于已耗时间 + 当前 percent 推算总时间
+    let timeRemaining = '--';
+    if (stageIdx > 0 && stage.percent > 0) {
+      const estimatedTotal = elapsed / stage.percent * 100;
+      const estimatedRemaining = estimatedTotal - elapsed;
+      if (estimatedRemaining > 3000) {
+        timeRemaining = estimatedRemaining < 60000
+          ? `${Math.round(estimatedRemaining / 1000)}秒`
+          : `${Math.round(estimatedRemaining / 60000)}分钟`;
+      }
+    }
+
+    if (onProgress) {
+      onProgress({
+        stage: stage.name + (detail ? ` - ${detail}` : ''),
+        percent: stage.percent,
+        timeRemaining,
+        dots: stage.dots,
+      });
+    }
+  }
+
+  _updateProgress(0, adjustment.substring(0, 30) + (adjustment.length > 30 ? '...' : ''));
+
+  const action = decision.action || 'modify_plan';
+
+  const enrichedDecision = {
+    query_params: { adjustment: adjustment || message },
+    toolData,
+  };
+
+  try {
+    _updateProgress(1);
+    const result = await agent._llmAdjust(enrichedDecision);
+    if (result.success) {
+      _updateProgress(2);
+      agent.session.addRound(message, decision.reply || '方案已调整～', {}, { state, action });
+      agent.session.current._reviewResult = null;  // 方案已修改，清除审核标记
+      agent.session.current._lastDiscussion = null;  // 方案已修改，清除讨论标记（避免干扰后续 LLM 判断）
+      return {
+        type: 'draft',
+        reply: decision.reply || '✅ 方案已调整～看看调整后的内容，还有什么想改的随时告诉我。',
+        draft: agent.session.draft,
+        action,
+        state: 'plan_ready',
+      };
+    }
+  } catch (e) {
+    Logger.error('orchestrator', `[state=${state}] LLM 调整失败`, e.message);
+    // 超时/失败时返回明确错误提示，不用 decision.reply（可能是简短回复，用户看不出问题）
+    const isTimeout = e.message.includes('超时') || e.message.includes('timeout') || e.message.includes('AbortError');
+    return {
+      type: 'reply',
+      reply: isTimeout
+        ? `⏱️ 方案调整超时了。你可以重试，或把需求拆小一点分多次调整。`
+        : `⚠️ 方案调整失败：${e.message}。可以重试，或换个方式描述需求。`,
+      action: 'error',
+      state,
+    };
+  }
+
+  // result.success === false（理论上 _llmAdjust 只会 throw 或返回 success）
+  return {
+    type: 'reply',
+    reply: '调整遇到了点问题，要不换个方式试试？',
+    action: 'error',
+    state,
+  };
+}
+
+/**
+ * 流程类 action 处理（confirm / reject / new_trip）
+ */
+async function _handleFlowAction(agent, decision, message, state, onProgress) {
+  const { action, reply } = decision;
+
+  // 确认方案
+  if (action === 'confirm') {
+    // 已有审核结果 → 直接确认归档
+    if (agent.session.current._reviewResult) {
+      return await _confirmPlan(agent);
+    }
+    // 否则先进行方案审核
+    if (agent.session.draft) {
+      if (onProgress) onProgress('正在审核方案，请稍等...');
+      const reviewResult = await _reviewPlan(agent);
+      agent.session.current._reviewResult = reviewResult;
+      return {
+        type: 'review_result',
+        reply: reviewResult.reply,
+        review: reviewResult,
+        draft: agent.session.draft,
+        action: 'review',
+        state,
+      };
+    }
+    return {
+      type: 'reply',
+      reply: '当前还没有方案，先告诉我你的需求吧～',
+      action: 'collect_info',
+      state,
+    };
+  }
+
+  // 否决/重新生成
+  if (action === 'reject') {
+    return await _rejectPlan(agent, message);
+  }
+
+  // 新开旅程
+  if (action === 'new_trip') {
+    agent.session.newSession();
+    Logger.info('orchestrator', '用户新开旅程');
+    return {
+      type: 'reply',
+      reply: reply || '🆕 好的，已经为你开启新旅程！\n\n告诉我您想去哪玩吧～',
+      action: 'new_trip',
+      state: 'gathering_info',
+    };
+  }
+}
+
+// ============================================================
+// 极简兜底（LLM 完全不可用时）
+// ============================================================
+
+/**
+ * 规则兜底决策（LLM 不可用或 [DECISION] 解析失败时）
+ *
+ * 设计原则：所有意图识别交给 LLM，代码不做正则匹配。
+ * 触发场景：
+ *   1. LLM 完全不可用（API 异常）→ 返回友好提示，引导用户重试
+ *   2. [DECISION] 块解析失败但 LLM 返回了 reply → reply 会被上层保留，此处只补 action
+ * 默认走 discuss（只回复不修改方案），让 LLM 下一轮重新决策，避免正则误触发。
+ */
+function _fallbackDecision(message, draft) {
+  return {
+    reply: '抱歉，我刚才没处理明白，能再说一遍吗？',
+    action: 'discuss',
+  };
+}
+
+/**
+ * 错误处理（状态感知）
+ */
+function _handleError(e, state) {
+  const msg = String(e.message || '');
+  let reply;
+  let errorType = 'error';
+  if (msg.includes('HTTP 429') || msg.includes('Too many requests') || msg.includes('限流')) {
+    reply = '⏳ 服务有点忙，刚才重试了几次还是没挤进去。\n\n你可以：\n1. 等几十秒再试试\n2. 或者点下方"重试"按钮再试一次';
+    errorType = 'rate_limit';
+  } else if (msg.includes('超时') || msg.includes('timeout') || msg.includes('AbortError')) {
+    reply = '⏱️ 生成有点慢，超时了。\n\n方案生成可能需要 30-90 秒，你可以点"重试"再试一次。';
+    errorType = 'timeout';
+  } else if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('网络')) {
+    reply = '🌐 网络连接好像有问题，检查一下网络再试试？';
+    errorType = 'network';
+  } else {
+    reply = `抱歉，出了点问题：${msg}。\n\n你可以点下方"重试"按钮再试一次。`;
+  }
+  return { type: 'error', reply, action: errorType, state };
+}
+
+// ============================================================
+// _executeIntentTool（扩展支持所有 7 个工具）
+// ============================================================
+
+/**
+ * 执行工具调用（支持所有数据源工具）
+ *
+ * 工具名兼容：flyai_search_train / search_train / searchTrain 均可
+ *
+ * @param {string} toolName - 工具名
+ * @param {object} params - 工具参数
+ * @returns {object} { success, data, error? }
+ */
+async function _executeIntentTool(toolName, params) {
+  // 归一化工具名：去掉 flyai_ 前缀，统一为 snake_case
+  const normalized = String(toolName || '')
+    .replace(/^flyai_/, '')
+    .replace(/([A-Z])/g, '_$1')
+    .toLowerCase()
+    .replace(/^_/, '');
+
+  switch (normalized) {
+    case 'search_train': {
+      const res = await flyaiTools.searchTrain(params.from || params.origin, params.to || params.destination, params.date || params.depDate || '');
+      if (!res.success) return { success: false, error: res.error };
+      const trains = res.data.options?.slice(0, 5) || [];
+      return {
+        success: true,
+        data: {
+          trains: trains.map(t => ({
+            车次: t.trainNo || '未知',
+            出发: t.departureStation + ' ' + (t.departureTime?.substring?.(11, 16) || ''),
+            到达: t.arrivalStation + ' ' + (t.arrivalTime?.substring?.(11, 16) || ''),
+            时长: t.durationHours ? t.durationHours.toFixed(1) + '小时' : '未知',
+            价格: t.price ? '¥' + t.price : '未知',
+            座位: t.seatType || '',
+          })),
+        },
+      };
+    }
+
+    case 'search_flight': {
+      const res = await flyaiTools.searchFlight(params.from || params.origin, params.to || params.destination, params.date || params.depDate || '');
+      if (!res.success) return { success: false, error: res.error };
+      const flights = res.data.options?.slice(0, 5) || [];
+      return {
+        success: true,
+        data: {
+          flights: flights.map(f => ({
+            航班: f.flightNo || f.transportName || '未知',
+            出发: f.departureStation + ' ' + (f.departureTime?.substring?.(11, 16) || ''),
+            到达: f.arrivalStation + ' ' + (f.arrivalTime?.substring?.(11, 16) || ''),
+            时长: f.durationHours ? f.durationHours.toFixed(1) + '小时' : '未知',
+            价格: f.price ? '¥' + f.price : '未知',
+            舱位: f.seatType || '',
+          })),
+        },
+      };
+    }
+
+    case 'search_poi': {
+      const city = params.city || params.cityName;
+      const res = await flyaiTools.searchPOI(city, { keyword: params.keyword || '' });
+      if (!res.success) return { success: false, error: res.error };
+      const pois = res.data.pois?.slice(0, 5) || [];
+      return {
+        success: true,
+        data: {
+          pois: pois.map(p => ({
+            名称: p.name || '未知',
+            门票: p.ticketPriceText || '免费',
+            地址: p.address || '',
+            简介: p.description || '',
+          })),
+        },
+      };
+    }
+
+    case 'search_hotel': {
+      const dest = params.destName || params.city;
+      const res = await flyaiTools.searchHotel(dest, params.checkInDate || '', params.checkOutDate || '', params);
+      if (!res.success) return { success: false, error: res.error };
+      return { success: true, data: res.data };
+    }
+
+    case 'keyword_search': {
+      const res = await flyaiTools.keywordSearch(params.query || params.keyword || '');
+      if (!res.success) return { success: false, error: res.error };
+      return { success: true, data: res.data };
+    }
+
+    case 'ai_search': {
+      const res = await flyaiTools.aiSearch(params.query || '');
+      if (!res.success) return { success: false, error: res.error };
+      return { success: true, data: res.data };
+    }
+
+    case 'amap_route':
+    case 'route_driving':
+    case 'direction_driving': {
+      const res = await legacyTools.directionDriving(params.origin || params.from, params.destination || params.to);
+      if (!res || !res.success) return { success: false, error: res?.error || '路线查询失败' };
+      return { success: true, data: res.data };
+    }
+
+    default:
+      return { success: false, error: `未知工具: ${toolName}` };
+  }
+}
+
+// ============================================================
+// 纯函数：方案生成链路（保留自原 _phaseExplorer，可直接复用）
+// ============================================================
+
+/**
  * 基于 decisions.cities 生成单城市段
  *
- * v3 架构：
- *   - 直接基于 cities 数组生成（不调用 LLM 拆分）
- *   - 每个城市 = 1 段（便于用户深度定制风格，如丽江小资、香格里拉户外）
- *   - 保留城市的 style 字段，供 LLM 编排时参考
+ * 每个城市 = 1 段（便于用户深度定制风格，如丽江小资、香格里拉户外）
  *
  * @param {object} decisions - 决策数据（必须包含 cities 数组）
  * @returns {Array} [{ from, to, days, cities, style, segmentIndex }, ...]
@@ -519,7 +1128,7 @@ function _buildSegmentsFromCities(decisions) {
 }
 
 /**
- * v4 第 2 步：LLM 生成整体规划（交通框架/景点选择/行程顺序/住宿策略/预算分配）
+ * LLM 生成整体规划（交通框架/景点选择/行程顺序/住宿策略/预算分配）
  *
  * LLM 基于用户需求先有全局视角，明确要查什么、查哪个城市、查什么类型
  * 输出 JSON 规划，用于指导后续真实数据验证
@@ -578,18 +1187,17 @@ ${JSON.stringify(segments, null, 2)}
 4. 预算分配总和要等于用户总预算
 5. 行程顺序要省时省力，避免走回头路`;
 
+  // 注意：MiniMax-M3 不支持 response_format，移除该参数
   const result = await _callWithRetry([
     { role: 'system', content: systemPrompt },
     { role: 'user', content: userPrompt },
-  ], { maxTokens: MAX_OUTPUT_TOKENS, temperature: 0.4, response_format: { type: 'json_object' }, timeoutMs: 240000 });
+  ], { maxTokens: MAX_OUTPUT_TOKENS, temperature: 0.4, timeoutMs: 540000 });
 
   const parsed = _extractJson(result);
   if (!parsed || typeof parsed !== 'object') {
     throw new Error(`整体规划 JSON 解析失败: ${result?.substring?.(0, 200)}`);
   }
-  // Bug M4 修复：校验 JSON 关键结构，确保后续 _verifyPlanWithRealData 能正常工作
-  // 必须包含的顶层字段：transportFramework / attractionsByCity / accommodationStrategy
-  // （itineraryOrder / budgetAllocation / riskNotes 为辅助字段，缺失不致命）
+  // 校验 JSON 关键结构
   const missingFields = [];
   if (!parsed.transportFramework || typeof parsed.transportFramework !== 'object') missingFields.push('transportFramework');
   if (!Array.isArray(parsed.attractionsByCity)) missingFields.push('attractionsByCity');
@@ -601,9 +1209,9 @@ ${JSON.stringify(segments, null, 2)}
 }
 
 /**
- * v4 第 3 步：用真实数据验证规划细节
+ * 用真实数据验证规划细节
  *
- * 根据 LLM 规划中的具体细节点做精准查询（不再机械查全部）：
+ * 根据 LLM 规划中的具体细节点做精准查询：
  * - 大交通：去程+返程（根据 plan.transportFramework.outbound/return.mode）
  * - 城市间交通：根据 interCity.mode 查询（火车/飞机/高德路线）
  * - 景点：根据 attractionsByCity.keyAttractions 用 searchPOI 查询
@@ -625,7 +1233,6 @@ async function _verifyPlanWithRealData(plan, decisions, onProgress) {
   };
 
   const tf = plan.transportFramework || {};
-  // Bug M1 修复：移除未使用的 startCity 变量
 
   // ===== 1. 大交通：去程 =====
   const outbound = tf.outbound;
@@ -636,7 +1243,6 @@ async function _verifyPlanWithRealData(plan, decisions, onProgress) {
       if (outbound.mode === 'high_speed_rail') {
         const r = await flyaiTools.searchTrain(outbound.from, outbound.to, '');
         if (r.success) data = r.data;
-        // Bug H2 修复：success=false 时记录到 errors
         else verified.errors.push(`去程交通 ${outbound.from}→${outbound.to} 查询失败: ${r.error || '无数据'}`);
       } else if (outbound.mode === 'plane') {
         const r = await flyaiTools.searchFlight(outbound.from, outbound.to, '');
@@ -694,7 +1300,6 @@ async function _verifyPlanWithRealData(plan, decisions, onProgress) {
         if (r.success) data = r.data;
         else verified.errors.push(`城际交通 ${seg.from}→${seg.to} 查询失败: ${r.error || '无数据'}`);
       } else if (seg.mode === 'chartered_car' || seg.mode === 'self_drive') {
-        // 高德驾车路线查询（tools.js 提供 directionDriving 方法）
         const r = await legacyTools.directionDriving(seg.from, seg.to);
         if (r && r.success) data = r.data;
         else verified.errors.push(`城际自驾 ${seg.from}→${seg.to} 路线查询失败: ${r?.error || '无数据'}`);
@@ -714,7 +1319,6 @@ async function _verifyPlanWithRealData(plan, decisions, onProgress) {
   if (onProgress) onProgress('查询景点真实信息...');
   for (const cityItem of attractions) {
     const city = cityItem.city;
-    // Bug L1 修复：city 为空时跳过，避免 searchPOI(undefined, ...) 无意义调用
     if (!city) continue;
     const keyAttractions = cityItem.keyAttractions || [];
     for (const attrName of keyAttractions) {
@@ -763,7 +1367,7 @@ async function _verifyPlanWithRealData(plan, decisions, onProgress) {
 }
 
 /**
- * v4 第 4 步：LLM 整合规划+真实数据，并验证符合用户需求/预算
+ * LLM 整合规划+真实数据，并验证符合用户需求/预算
  *
  * 基于整体规划（骨架）+ 验证后的真实数据（血肉）整合完整方案
  * 末尾输出"需求验证"章节，逐项检查是否符合用户需求/预算
@@ -776,7 +1380,6 @@ async function _verifyPlanWithRealData(plan, decisions, onProgress) {
  * @returns {string} 完整方案 Markdown
  */
 async function _llmIntegrateAndValidate(decisions, plan, verifiedData, segments, onProgress) {
-  // Bug H1 修复：onProgress 已在 _phaseExplorer 第 4 步调用，此处不再重复
   const systemPrompt = [
     '你是专业的旅行规划师。基于整体规划+真实数据，整合完整旅行方案（Markdown）。',
     '',
@@ -833,7 +1436,7 @@ async function _llmIntegrateAndValidate(decisions, plan, verifiedData, segments,
     '模型支持超长上下文（1M tokens），越详细越好。直接输出 Markdown，不要 JSON，不要解释。',
   ].join('\n');
 
-  // Bug L3 修复：对 verifiedData 字段做容错，避免 undefined 时 JSON.stringify 抛错
+  // 对 verifiedData 字段做容错，避免 undefined 时 JSON.stringify 抛错
   const transportVerified = verifiedData?.transportVerified || [];
   const attractionsVerified = verifiedData?.attractionsVerified || [];
   const accommodationsVerified = verifiedData?.accommodationsVerified || [];
@@ -873,16 +1476,17 @@ ${JSON.stringify(segments, null, 2)}
 10. 末尾必须输出"## 需求验证"章节，逐项检查并说明调整措施
 11. 不用担心输出长度，越详细越好`;
 
+  // timeoutMs=540s（9分钟）：prompt 复杂 + 输出长 + MiniMax-M3 推理模型思考时间长
+  //   proxy-server 超时 600s 留 60s 余量
   return await _callAPI([
     { role: 'system', content: systemPrompt },
     { role: 'user', content: userPrompt },
-  ], { maxTokens: MAX_OUTPUT_TOKENS, temperature: 0.3, timeoutMs: 280000 });
+  ], { maxTokens: MAX_OUTPUT_TOKENS, temperature: 0.3, timeoutMs: 540000 });
 }
 
 /**
- * 查询真实数据（交通+酒店+景点）用于补充 LLM 编排
+ * 查询真实数据（交通+酒店+景点）用于补充 LLM 编排（v3 降级链路）
  *
- * v3 架构：不再调用 ai-search，改用 search-* 精准查询接口
  * - 去程+返程大交通：searchTrain 或 searchFlight
  * - 每个城市酒店：searchHotel
  * - 每个城市景点：searchPOI
@@ -902,7 +1506,6 @@ async function _fetchRealDataForPlan(segments, decisions, onProgress) {
   const firstCity = cities[0];
   const lastCity = cities[cities.length - 1];
 
-  // Bug #4 修复：明确处理各种交通方式
   const needsFlightQuery = transport === 'plane' || transport === 'mixed';
   const needsTrainQuery = transport === 'high_speed_rail' || transport === 'mixed';
   const isSelfDrive = transport === 'self_drive';
@@ -1004,9 +1607,8 @@ async function _fetchRealDataForPlan(segments, decisions, onProgress) {
 }
 
 /**
- * LLM 基于真实数据编排完整旅行方案
+ * LLM 基于真实数据编排完整旅行方案（v3 降级链路）
  *
- * v3 架构核心函数：LLM 为主，真实数据为补充
  * - 真实数据（交通班次、酒店名称、景点门票）优先使用
  * - 数据查询失败时用 AI 内部知识补充，标注"（AI 估算）"
  * - 保留所有细节（班次号、价格、开放时间等）
@@ -1096,11 +1698,11 @@ ${realData.errors.length > 0 ? realData.errors.join('\n') : '（无）'}
   return await _callAPI([
     { role: 'system', content: systemPrompt },
     { role: 'user', content: userPrompt },
-  ], { maxTokens: MAX_OUTPUT_TOKENS, temperature: 0.3, timeoutMs: 280000 });
+  ], { maxTokens: MAX_OUTPUT_TOKENS, temperature: 0.3, timeoutMs: 540000 });
 }
 
 /**
- * 极端兜底：纯 LLM 生成（v3：可携带已查到的真实数据）
+ * 极端兜底：纯 LLM 生成（可携带已查到的真实数据）
  */
 async function _llmGenerateOnly(decisions, realData) {
   const fallbackSystemPrompt = [
@@ -1121,7 +1723,6 @@ async function _llmGenerateOnly(decisions, realData) {
 
   let fallbackUserPrompt = `请根据以下信息生成旅行方案：\n\n${JSON.stringify(decisions, null, 2)}`;
 
-  // Bug #2 修复：携带已查到的真实数据，避免完全丢弃
   if (realData && (realData.transport.length > 0 || realData.hotel.length > 0 || realData.poi.length > 0)) {
     fallbackUserPrompt += `\n\n# 已查到的真实数据\n`;
     if (realData.transport.length > 0) {
@@ -1138,380 +1739,12 @@ async function _llmGenerateOnly(decisions, realData) {
   return await _callAPI([
     { role: 'system', content: fallbackSystemPrompt },
     { role: 'user', content: fallbackUserPrompt },
-  ], { maxTokens: MAX_OUTPUT_TOKENS, temperature: 0.5, timeoutMs: 240000 });
+  ], { maxTokens: MAX_OUTPUT_TOKENS, temperature: 0.5, timeoutMs: 540000 });
 }
 
-/**
- * 启发式检测用户是否想开新旅程
- * 命中关键词即视为新旅程意图，弹出软提示让用户确认
- * @param {string} message - 用户消息
- * @returns {boolean} true 表示新旅程意图
- */
-function _detectNewTripIntent(message) {
-  if (!message) return false;
-  const m = String(message).trim();
-  const newTripKeywords = [
-    /新开一个行程|新开行程|开新行程|新开旅程/,
-    /开启新旅程|开启新行程/,
-    /新规划|重新规划|重来|重新来/,
-    /换一个目的地|换个目的地/,
-  ];
-  for (const re of newTripKeywords) {
-    if (re.test(m)) return true;
-  }
-  return false;
-}
-
-/**
- * 阶段四：多源再加工
- */
-async function _phaseOrchestrator(agent, message, onProgress) {
-  // 启发式新旅程意图检测（仅在非 INTENT 阶段）
-  if (agent.session.current.phase !== 'INTENT') {
-    const newTrip = _detectNewTripIntent(message);
-    if (newTrip) {
-      const currentDest = agent.session.decisions.destination;
-      const destHint = currentDest ? `你之前正在规划「${currentDest}」` : '当前会话中已有内容';
-      agent.session.current._pendingNewTrip = true;
-      return {
-        type: 'new_trip_suggestion',
-        reply: `${destHint}，是想要**开始新旅程**吗？\n\n• 回复 "确认新开" → 清空当前会话，开始新规划\n• 回复 "继续修改" → 继续调整当前方案`,
-        action: 'new_trip_confirm',
-        phase: agent.session.current.phase,
-        currentDestination: currentDest,
-      };
-    }
-  }
-
-  agent.setRole('orchestrator');
-  agent.session.setPhase('ORCHESTRATOR');
-
-  let result;
-  let toolData;
-
-  // 构造带当前方案的上下文消息
-  let contextParts = [];
-  contextParts.push(`# 当前方案\n${agent.session.draft}`);
-
-  // 如果有审核结果，加入上下文（帮助理解用户基于审核建议的回复）
-  const reviewResult = agent.session.current._reviewResult;
-  if (reviewResult && reviewResult.success) {
-    const reviewSummary = {
-      overallScore: reviewResult.overallScore,
-      issues: reviewResult.issues || [],
-      suggestions: reviewResult.suggestions || [],
-      summary: reviewResult.summary || '',
-    };
-    contextParts.push(`# 方案审核结果（上一轮给出的审核建议）\n${JSON.stringify(reviewSummary, null, 2)}`);
-  }
-
-  contextParts.push(`# 用户修改意见\n${message}`);
-  const contextMessage = contextParts.join('\n\n');
-
-  // LLM 决策：调用哪个数据源
-  let decision;
-  try {
-    // maxTokens 3000：modify_multi 场景 modifications 数组可能较长，1500 会截断
-    decision = await agent.think(contextMessage, { maxTokens: 3000, temperature: 0.3, timeoutMs: 90000 });
-    Logger.info('orchestrator', 'LLM 决策', { action: decision.action, data_source: decision.data_source });
-  } catch (thinkErr) {
-    Logger.warn('orchestrator', 'LLM 决策失败，使用规则兜底:', thinkErr.message);
-    decision = _fallbackDecision(message, agent.session.draft);
-    Logger.info('orchestrator', '规则兜底决策', { action: decision.action, data_source: decision.data_source });
-  }
-
-  // 二次校验：如果 LLM 返回的 decision 没有有效 action 或 data_source（如 JSON 解析失败走了 _extractFallbackReply），
-  // 说明 LLM 输出格式不对，回退到规则匹配，确保至少能调用 llm_internal 真正修改方案
-  const validActions = ['confirm', 'reject', 'view_plan', 'none', 'discuss', 'merge', 'modify_accommodation', 'modify_attraction', 'modify_transport', 'modify_dining', 'modify_pace', 'modify_multi'];
-  const hasValidDecision = decision && validActions.includes(decision.action);
-  if (!hasValidDecision) {
-    Logger.warn('orchestrator', 'LLM 返回的 decision 无效（action 缺失或未知），回退到规则匹配', {
-      action: decision?.action,
-      data_source: decision?.data_source,
-      replyPreview: decision?.reply?.substring?.(0, 100),
-    });
-    const ruleDecision = _fallbackDecision(message, agent.session.draft);
-    // 保留 LLM 的自然语言回复（更自然），但用规则匹配的 action/data_source 确保方案会被修改
-    decision = {
-      ...ruleDecision,
-      reply: decision?.reply || ruleDecision.reply,
-    };
-    Logger.info('orchestrator', '回退后决策', { action: decision.action, data_source: decision.data_source });
-  }
-
-  // 检查是否确认/否决
-  if (decision.action === 'confirm') {
-    // 如果已经是审核后的二次确认，则真正确认
-    if (agent.session.current._reviewDone) {
-      return await _phaseConfirm(agent);
-    }
-    // 否则先进行方案审核
-    if (onProgress) onProgress('正在对方案进行整体审核，检查行程合理性和预算...');
-    const reviewResult = await _reviewPlan(agent);
-    agent.session.current._reviewDone = true;
-    agent.session.current._reviewResult = reviewResult;
-    return {
-      type: 'review_result',
-      reply: reviewResult.reply,
-      review: reviewResult,
-      draft: agent.session.draft,
-      action: 'review',
-      phase: 'ORCHESTRATOR',
-    };
-  }
-  if (decision.action === 'reject') {
-    return await _phaseReject(agent, message);
-  }
-
-  // action: view_plan — 查看当前方案
-  if (decision.action === 'view_plan') {
-    const reply = decision.reply || '这是当前的方案：';
-    agent.session.addRound(message, reply, {});
-    return {
-      type: 'draft',
-      reply: reply,
-      draft: agent.session.draft,
-      action: 'view_plan',
-      phase: 'ORCHESTRATOR',
-    };
-  }
-
-  // action: discuss — 讨论性回复，只回复不修改方案
-  // 用户在询问/反馈/探讨，等用户确认后再合并到方案
-  if (decision.action === 'discuss') {
-    let reply = decision.reply || '';
-    // 如果 LLM 的回复为空（如 JSON 解析失败 + think 标签占满输出），
-    // 用规则匹配的默认讨论性回复兜底
-    if (!reply || reply.trim().length < 5) {
-      reply = '你说得有道理。让我分析一下当前的安排，给你几个建议：\n\n1. 保持原方案不变\n2. 稍作调整\n\n你觉得哪个合适？或者有其他想法？';
-    }
-    // 记录讨论内容到 session，供下一轮 merge 使用
-    agent.session.current._pendingMerge = true;
-    agent.session.current._lastDiscussion = {
-      userMessage: message,
-      aiReply: reply,
-      timestamp: Date.now(),
-    };
-    agent.session.addRound(message, reply, {});
-    Logger.info('orchestrator', '讨论模式：只回复不修改方案，等待用户确认合并');
-    return {
-      type: 'reply',
-      reply: reply,
-      draft: agent.session.draft,
-      action: 'discuss',
-      phase: 'ORCHESTRATOR',
-    };
-  }
-
-  // action: none — 只是回答问题，不修改方案
-  if (decision.action === 'none') {
-    agent.session.addRound(message, decision.reply || '', {});
-    return {
-      type: 'reply',
-      reply: decision.reply || '好的，我知道了。',
-      draft: agent.session.draft,
-      action: 'none',
-      phase: 'ORCHESTRATOR',
-    };
-  }
-
-  // action: merge — 用户确认把上一轮讨论的内容合并到方案
-  if (decision.action === 'merge') {
-    const lastDiscussion = agent.session.current._lastDiscussion;
-    agent.session.current._pendingMerge = false;
-    agent.session.current._lastDiscussion = null;
-
-    // 优先用 LLM 返回的 adjustment，否则用上一轮讨论的用户消息
-    const adjustment = decision.query_params?.adjustment
-      || lastDiscussion?.userMessage
-      || message;
-    const mergeDecision = {
-      ...decision,
-      data_source: 'llm_internal',
-      query_params: { adjustment },
-    };
-
-    if (onProgress) onProgress('正在把讨论内容合并到方案...');
-    Logger.info('orchestrator', '合并讨论内容到方案', { adjustmentPreview: adjustment.substring(0, 100) });
-    try {
-      result = await agent.act(mergeDecision, flyaiTools, legacyTools);
-    } catch (e) {
-      Logger.error('orchestrator', '合并讨论内容失败:', e.message);
-      result = { success: false, error: e.message, source: 'error' };
-    }
-    // 跳过下方的 modify_multi/llm_internal/其他数据源处理，直接走 result 统一处理
-  } else if (decision.action === 'modify_multi' && Array.isArray(decision.modifications)) {
-    const modifications = decision.modifications;
-    Logger.info('orchestrator', `多修改点处理：共 ${modifications.length} 个修改点`);
-
-    // 收集所有工具查询到的数据
-    const toolResults = [];
-    let processedCount = 0;
-
-    for (const mod of modifications) {
-      processedCount++;
-      const modLabel = {
-        flyai_search_hotel: '酒店',
-        flyai_search_poi: '景点',
-        flyai_search_train: '车次',
-        flyai_search_flight: '航班',
-        flyai_keyword_search: '信息',
-        amap_route: '路线',
-        llm_internal: '行程',
-      }[mod.data_source] || '信息';
-
-      // llm_internal 类型不需要提前查数据，跳过
-      if (mod.data_source === 'llm_internal') {
-        continue;
-      }
-
-      // 调用工具查询数据
-      try {
-        if (onProgress) onProgress(`(${processedCount}/${modifications.length}) 正在查询${modLabel}信息...`);
-        const modResult = await agent.act(mod, flyaiTools, legacyTools);
-        if (modResult.success && modResult.data) {
-          toolResults.push({
-            description: mod.description,
-            data_source: mod.data_source,
-            data: modResult.data,
-          });
-          const toolSummary = _formatToolResult(modResult.data, mod.data_source);
-          if (onProgress && toolSummary) {
-            onProgress(`(${processedCount}/${modifications.length}) ${modLabel}查到了！${toolSummary}`);
-          }
-        }
-      } catch (e) {
-        Logger.warn('orchestrator', `修改点 ${mod.description} 查询失败:`, e.message);
-        // 单个修改点失败不影响整体，继续处理下一个
-      }
-    }
-
-    // 把所有修改点 + 查询到的数据一起传给 llm_internal 整合
-    if (onProgress) onProgress('正在整合所有修改到方案中...');
-
-    // 构造完整的 adjustment 文本
-    const allAdjustments = modifications.map((m, i) => `${i + 1}. ${m.description}`).join('\n');
-
-    // 构造工具数据文本
-    let toolDataText = '';
-    if (toolResults.length > 0) {
-      toolDataText = '\n\n# 查询到的真实数据\n' + toolResults.map((tr, i) =>
-        `## ${i + 1}. ${tr.description}（来源：${tr.data_source}）\n${JSON.stringify(tr.data, null, 2)}`
-      ).join('\n\n');
-    }
-
-    const multiDecision = {
-      ...decision,
-      data_source: 'llm_internal',
-      query_params: {
-        adjustment: allAdjustments + toolDataText,
-      },
-    };
-
-    try {
-      result = await agent.act(multiDecision, flyaiTools, legacyTools);
-    } catch (e) {
-      Logger.error('orchestrator', '多修改点整合失败:', e.message);
-      result = { success: false, error: e.message, source: 'error' };
-    }
-  } else if (decision.data_source === 'llm_internal') {
-    // llm_internal：直接用 LLM 修改方案
-    if (onProgress) onProgress('正在调整方案...');
-    result = await agent.act(decision, flyaiTools, legacyTools);
-  } else {
-    // 其他数据源：先调用工具查询，再把结果传给 LLM 整合
-    const toolLabel = {
-      flyai_search_hotel: '酒店',
-      flyai_search_poi: '景点',
-      flyai_search_train: '车次',
-      flyai_search_flight: '航班',
-      flyai_keyword_search: '信息',
-      amap_route: '路线',
-      llm_internal: '行程',
-    }[decision.data_source] || '信息';
-
-    if (onProgress) onProgress(`正在查询${toolLabel}信息...`);
-
-    try {
-      result = await agent.act(decision, flyaiTools, legacyTools);
-
-      if (result.success && result.data) {
-        toolData = result.data;
-        // 把查询结果反馈给用户
-        const toolSummary = _formatToolResult(result.data, decision.data_source);
-        if (onProgress && toolSummary) {
-          onProgress(`查到了！${toolSummary}\n\n正在整合到方案中...`);
-        }
-
-        // 把工具查询结果 + 用户修改意见一起传给 _llmAdjust 整合
-        const enrichedDecision = {
-          ...decision,
-          data_source: 'llm_internal',
-          query_params: {
-            adjustment: `${decision.query_params?.adjustment || message}\n\n# 工具查询到的真实数据\n${JSON.stringify(toolData, null, 2)}`,
-          },
-        };
-        result = await agent.act(enrichedDecision, flyaiTools, legacyTools);
-      } else {
-        // 工具查询失败，降级到 llm_internal
-        Logger.warn('orchestrator', `${decision.data_source} 查询失败，降级到 llm_internal`);
-        if (onProgress) onProgress('查询失败，用内部知识调整方案...');
-        const fallbackDecision = {
-          ...decision,
-          data_source: 'llm_internal',
-          query_params: { adjustment: decision.query_params?.adjustment || message },
-        };
-        result = await agent.act(fallbackDecision, flyaiTools, legacyTools);
-      }
-    } catch (e) {
-      Logger.error('orchestrator', '数据源调用失败:', e.message);
-      // 降级到 llm_internal
-      if (onProgress) onProgress('查询出错，用内部知识调整方案...');
-      const fallbackDecision = {
-        ...decision,
-        data_source: 'llm_internal',
-        query_params: { adjustment: decision.query_params?.adjustment || message },
-      };
-      try {
-        result = await agent.act(fallbackDecision, flyaiTools, legacyTools);
-      } catch (e2) {
-        result = { success: false, error: e2.message, source: 'error' };
-      }
-    }
-  }
-
-  // 记录轮次
-  agent.session.addRound(message, decision.reply || '', {
-    modification: { action: decision.action, source: decision.data_source },
-  });
-
-  // 更新方案
-  let updatedDraft = agent.session.draft;
-  let replyText = decision.reply || '已更新方案。';
-
-  if (result.success && result.data) {
-    // llm_internal 已经在 _llmAdjust 中更新了 draft，直接使用
-    updatedDraft = result.data;
-    // reply 用 decision.reply，但如果它看起来像 JSON 就用简洁提示
-    if (replyText.trim().startsWith('{') || replyText.trim().startsWith('```')) {
-      replyText = toolData
-        ? '✅ 已查询到真实数据并整合到方案中！看看调整后的内容，还有什么想改的随时告诉我。'
-        : '✅ 方案已更新！看看调整后的内容，还有什么想改的随时告诉我。';
-    }
-    // 方案已修改，重置审核标记，下次确认需要重新审核
-    agent.session.current._reviewDone = false;
-    agent.session.current._reviewResult = null;
-  }
-
-  return {
-    type: 'reply',
-    reply: replyText,
-    draft: updatedDraft,
-    action: decision.action,
-    phase: 'ORCHESTRATOR',
-    source: result.source || 'unknown',
-  };
-}
+// ============================================================
+// 方案审核 + 确认/否决流程
+// ============================================================
 
 /**
  * 方案审核：检查行程合理性、预算匹配度、需求满足度
@@ -1571,23 +1804,25 @@ ${draft}
     const resultText = await _callWithRetry([
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
-    ], { maxTokens: 3000, temperature: 0.3, timeoutMs: 60000 });
+    ], { maxTokens: MAX_OUTPUT_TOKENS, temperature: 0.3, timeoutMs: 540000 });
 
-    // 解析 JSON
+    // 清理 think 标签（MiniMax-M3 推理模型可能输出 <think>...</think>）
+    const cleanedText = resultText.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+
+    // 解析 JSON（用 _extractJson 鲁棒提取，处理 markdown 代码块等场景）
     let review;
     try {
-      review = JSON.parse(resultText.trim());
+      review = _extractJson(cleanedText);
     } catch (parseErr) {
-      // 兜底：尝试从文本中提取 JSON
-      const jsonMatch = resultText.match(/\{[\s\S]*\}/);
+      // _extractJson 失败时，尝试正则匹配
+      const jsonMatch = cleanedText.match(/\{[\s\S]*\}/);
       if (jsonMatch) {
         review = JSON.parse(jsonMatch[0]);
       } else {
-        throw new Error('JSON 解析失败');
+        throw new Error('JSON 解析失败：' + parseErr.message);
       }
     }
 
-    // 构造给用户看的回复
     const reply = _buildReviewReply(review);
 
     Logger.info('orchestrator', '方案审核完成', {
@@ -1596,11 +1831,7 @@ ${draft}
       suggestions: review.suggestions?.length || 0,
     });
 
-    return {
-      success: true,
-      ...review,
-      reply,
-    };
+    return { success: true, ...review, reply };
   } catch (e) {
     Logger.warn('orchestrator', '方案审核失败:', e.message);
     return {
@@ -1624,7 +1855,6 @@ ${draft}
 function _buildReviewReply(review) {
   const lines = [];
 
-  // 总体评价
   const score = review.overallScore || 0;
   let emoji = '✅';
   let levelText = '良好';
@@ -1635,7 +1865,6 @@ function _buildReviewReply(review) {
 
   lines.push(`${emoji} **方案审核完成**  整体评分：**${score}分**（${levelText}）\n`);
 
-  // 分项评分
   lines.push('| 维度 | 评分 |');
   lines.push('|------|:----:|');
   lines.push(`| 🗺️ 行程合理性 | ${review.itineraryScore || '-'}分 |`);
@@ -1643,12 +1872,10 @@ function _buildReviewReply(review) {
   lines.push(`| 🎯 需求满足度 | ${review.needsScore || '-'}分 |`);
   lines.push('');
 
-  // 总结
   if (review.summary) {
     lines.push(`📝 **小结**：${review.summary}\n`);
   }
 
-  // 问题列表
   const issues = review.issues || [];
   if (issues.length > 0) {
     lines.push('⚠️ **发现的问题**：\n');
@@ -1662,7 +1889,6 @@ function _buildReviewReply(review) {
     lines.push('');
   }
 
-  // 改进建议
   const suggestions = review.suggestions || [];
   if (suggestions.length > 0) {
     lines.push('💡 **改进建议**（按重要性排序）：\n');
@@ -1672,12 +1898,10 @@ function _buildReviewReply(review) {
     lines.push('');
   }
 
-  // 没有问题时的正面反馈
   if (issues.length === 0 && suggestions.length === 0) {
     lines.push('🎉 方案整体很棒，没有发现明显问题！\n');
   }
 
-  // 二次确认提示
   lines.push('---');
   lines.push('**确认预订这个方案吗？** 你可以：');
   lines.push('- 回复「确认」或「没问题」→ 最终确认并保存方案');
@@ -1687,197 +1911,27 @@ function _buildReviewReply(review) {
 }
 
 /**
- * LLM 决策失败时的规则兜底
- * 基于关键词匹配判断用户意图
+ * 确认方案：压缩 session → 更新画像 → 归档 → 写入记忆
+ *
+ * 设置 confirmed = true（派生状态变为 confirmed）
  */
-function _fallbackDecision(message, draft) {
-  const msg = message.toLowerCase().trim();
-
-  // 查看方案类
-  if (/^(看看?方案|查看方案|详细方案|方案详情|现在.*什么样|目前.*方案|当前.*方案|方案.*什么样|给我看.*方案)$/.test(msg) ||
-      /^看看?(行程|计划|安排)$/.test(msg) ||
-      /(再(看|说|讲)一下|重新看|完整.*方案|全部.*方案)/.test(msg)) {
-    return {
-      reply: '好的，这是当前的完整方案：',
-      action: 'view_plan',
-      reasoning: '规则匹配：用户想查看当前方案',
-    };
-  }
-
-  // 确认类
-  if (/^(确认|没问题|就这个|好的|可以|ok|行|定了|预订|保存)$/.test(msg) ||
-      /确认.*方案|方案.*确认|就这个.*方案|没问题.*方案/.test(msg)) {
-    return {
-      reply: '好的！',
-      action: 'confirm',
-      reasoning: '规则匹配：用户确认方案',
-    };
-  }
-
-  // 否决/重新生成类
-  if (/不满意|不行|不好|重新来|重新生成|换一个|换个方案|重做|重来/.test(msg)) {
-    return {
-      reply: '好的，我重新给你做一份方案～',
-      action: 'reject',
-      reasoning: '规则匹配：用户否决方案',
-    };
-  }
-
-  // 讨论性输入识别（优先级高于 modify_*，避免讨论性输入误触发方案修改）
-  // 特征：用户在陈述观点/反馈/探讨，未明确要求修改方案
-  // 这类输入应走 discuss 模式，先讨论，用户确认后再合并
-  const modifyVerbs = ['换', '加', '减', '移', '删', '改', '调整', '增加', '去掉', '删除', '挪'];
-  const hasModifyVerb = modifyVerbs.some(v => msg.includes(v));
-  const discussMarkers = [
-    '没有', '不太', '感觉', '觉得', '好像', '应该', '是不是', '会不会',
-    '有没有', '能不能', '可不可以', '怎么样', '如何', '不合理', '有问题',
-    '可以考虑', '建议', '是不是应该', '需要不需要', '要不要',
-  ];
-  const hasDiscussMarker = discussMarkers.some(m => msg.includes(m));
-  const hasQuestionMark = /[？?]/.test(msg);
-
-  // 没有明确修改动词 + 包含讨论性特征词或问号 → 讨论性输入
-  if (!hasModifyVerb && (hasDiscussMarker || hasQuestionMark)) {
-    Logger.info('orchestrator', '规则兜底：检测到讨论性输入，走 discuss 模式');
-    return {
-      reply: '',  // 留空，让二次校验保留 LLM 的原始回复
-      action: 'discuss',
-      reasoning: '规则匹配：讨论性输入（无明确修改动词 + 讨论特征词/问号）',
-    };
-  }
-
-  // 检测是否为多修改点场景
-  // 1. 有数字编号（1. 2. 3. 或 1） 2）
-  const hasNumbered = /(^|\n)\s*\d+[\.、\)）]/.test(msg);
-  // 2. 有多个逗号/顿号分隔的修改短句
-  const commaCount = (msg.match(/[，,；;]/g) || []).length;
-  // 3. 统计修改类关键词出现次数
-  let keywordCount = 0;
-  for (const kw of modifyVerbs) {
-    const re = new RegExp(kw, 'g');
-    const matches = msg.match(re);
-    if (matches) keywordCount += matches.length;
-  }
-
-  const isMulti = hasNumbered || (commaCount >= 2 && keywordCount >= 2) || keywordCount >= 3;
-
-  if (isMulti) {
-    Logger.info('orchestrator', '规则兜底：检测到多修改点场景，统一用 llm_internal 处理');
-    return {
-      reply: '好的，我来帮你做这些调整～',
-      action: 'modify_pace',
-      data_source: 'llm_internal',
-      query_params: { adjustment: message },
-      reasoning: '规则匹配：多修改点场景，统一用 llm_internal 处理',
-    };
-  }
-
-  // 酒店相关
-  if (/酒店|住宿|宾馆|民宿|客栈|海景房|便宜|贵|换.*住/.test(msg)) {
-    return {
-      reply: '好的，我帮你调整一下住宿～',
-      action: 'modify_accommodation',
-      data_source: 'llm_internal',
-      query_params: { adjustment: message },
-      reasoning: '规则匹配：修改住宿',
-    };
-  }
-
-  // 景点相关（注意：不用单独的"海"字匹配，避免"上海""海边"等误触发）
-  if (/景点|景区|公园|泰山|崂山|沙滩|海边|海岛|博物馆|纪念馆|换.*景点|加.*景点|减.*景点|去掉.*景点/.test(msg)) {
-    return {
-      reply: '好的，我帮你调整景点安排～',
-      action: 'modify_attraction',
-      data_source: 'llm_internal',
-      query_params: { adjustment: message },
-      reasoning: '规则匹配：修改景点',
-    };
-  }
-
-  // 交通相关
-  if (/飞机|航班|高铁|火车|车次|自驾|开车|打车|地铁|公交|交通/.test(msg)) {
-    return {
-      reply: '好的，我帮你看看交通安排～',
-      action: 'modify_transport',
-      data_source: 'llm_internal',
-      query_params: { adjustment: message },
-      reasoning: '规则匹配：修改交通',
-    };
-  }
-
-  // 餐饮相关
-  if (/餐厅|吃饭|美食|海鲜|小吃|餐饮|吃什么|推荐.*吃/.test(msg)) {
-    return {
-      reply: '好的，我帮你看看有什么好吃的～',
-      action: 'modify_dining',
-      data_source: 'llm_internal',
-      query_params: { adjustment: message },
-      reasoning: '规则匹配：修改餐饮',
-    };
-  }
-
-  // 行程节奏/顺序调整
-  if (/调整|改一下|换一下|太累|太赶|轻松|慢一点|太快|移到|挪到|改时间|改行程|行程.*调整/.test(msg)) {
-    return {
-      reply: '好的，我帮你调整一下行程节奏～',
-      action: 'modify_pace',
-      data_source: 'llm_internal',
-      query_params: { adjustment: message },
-      reasoning: '规则匹配：调整行程节奏',
-    };
-  }
-
-  // 下雨/天气相关
-  if (/下雨|雨天|天气|太热|太冷|晒/.test(msg)) {
-    return {
-      reply: '好的，我帮你调整一下行程，考虑天气因素～',
-      action: 'modify_pace',
-      data_source: 'llm_internal',
-      query_params: { adjustment: message },
-      reasoning: '规则匹配：天气原因调整行程',
-    };
-  }
-
-  // 纯咨询/不修改方案（含问号或只是问问）
-  if (/\？|\?|多少钱|几点|怎么去|在哪|远不远|需要多久|多少时间/.test(msg)) {
-    return {
-      reply: '这个问题我帮你查一下～',
-      action: 'none',
-      reasoning: '规则匹配：纯咨询问题',
-    };
-  }
-
-  // 默认：当作行程调整
-  return {
-    reply: '好的，我帮你调整一下方案～',
-    action: 'modify_pace',
-    data_source: 'llm_internal',
-    query_params: { adjustment: message },
-    reasoning: '规则匹配：默认行程调整',
-  };
-}
-
-/**
- * 阶段五：确认
- */
-async function _phaseConfirm(agent) {
+async function _confirmPlan(agent) {
   Logger.info('orchestrator', '用户确认方案');
 
   const destination = agent.session.decisions.destination;
   const draft = agent.session.draft;
-  const decisions = agent.session.decisions;
 
   // 捕获压缩前的会话数据（用于记忆提取，压缩后可能丢失细节）
   const sessionMdForMemory = agent.session.toMarkdown();
 
   // 压缩 session
   if (agent.session.roundCount > 5) {
-    await agent.session.compress((prompt) => agent.chat(prompt, { maxTokens: 1000 }));
+    await agent.session.compress((prompt) => agent.chat(prompt, { maxTokens: 16000 }));
   }
 
   // 更新画像
   await agent.profile.updateFromSession(agent.session, (prompt) =>
-    agent.chat(prompt, { maxTokens: 1500 })
+    agent.chat(prompt, { maxTokens: 16000 })
   );
 
   // 归档
@@ -1909,30 +1963,50 @@ async function _phaseConfirm(agent) {
     }
   }).catch(e => Logger.warn('orchestrator', '标题生成失败(非阻塞):', e.message));
 
-  agent.session.setPhase('CONFIRMED');
+  // 标记为已确认（派生状态变为 confirmed）
+  agent.session.current.confirmed = true;
+  agent.session._save();
 
   return {
     type: 'confirmed',
     reply: '方案已确认并归档！你可以通过方案中的链接去预订。下次再来找我，我会记住你的偏好。',
     draft: agent.session.draft,
     action: 'confirmed',
-    phase: 'CONFIRMED',
+    state: 'confirmed',
     tripId: trip.id,
   };
 }
 
 /**
- * 处理用户确认新开旅程
+ * 否决/重新生成：压缩 session → 清除草稿 → 返回需求摘要
+ *
+ * 清除 currentDraft（派生状态回到 gathering_info 或 ready_to_generate）
  */
-async function _confirmNewTrip(agent) {
-  Logger.info('orchestrator', '用户确认新开旅程');
-  agent.session.newSession();
-  agent.setRole('intent');
+async function _rejectPlan(agent, message) {
+  Logger.info('orchestrator', '用户否决方案，重新整理需求');
+
+  // 压缩 session（保留摘要供参考）
+  const compressed = await agent.session.compress((prompt) =>
+    agent.chat(prompt, { maxTokens: 16000 })
+  );
+
+  // 清除草稿和审核标记（派生状态回到需求收集阶段）
+  agent.session.setDraft('');
+  agent.session.current._reviewResult = null;
+
+  // 整理关键信息摘要
+  const decisions = agent.session.decisions;
+  const summary = _buildDecisionSummary(decisions, compressed);
+
+  // 派生状态：reject 后 currentDraft 已清空，状态取决于 keyDecisions 是否齐全
+  const newState = _deriveState(agent.session);
+
   return {
     type: 'reply',
-    reply: '🆕 好的，已经为你开启新旅程！\n\n告诉我您想去哪玩吧～',
-    action: 'new_trip',
-    phase: 'INTENT',
+    reply: `好的，让我整理一下目前的信息，你看看哪些需要调整：\n\n${summary}\n\n直接告诉我改哪些，我重新给你生成方案。`,
+    action: 'reconfigure',
+    state: newState,
+    compressed,
   };
 }
 
@@ -1965,7 +2039,7 @@ async function _generateSessionTitle(agent) {
     const result = await _callAPI([
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
-    ], { maxTokens: 100, temperature: 0.5, timeoutMs: 30000 });
+    ], { maxTokens: 500, temperature: 0.5, timeoutMs: 30000 });
     const title = String(result).trim().split('\n')[0].slice(0, 30);
     return title || null;
   } catch (e) {
@@ -1974,33 +2048,9 @@ async function _generateSessionTitle(agent) {
   }
 }
 
-/**
- * 阶段五：否决/重新生成
- */
-async function _phaseReject(agent, message) {
-  Logger.info('orchestrator', '用户否决方案，重新整理需求');
-
-  // 压缩 session
-  const compressed = await agent.session.compress((prompt) =>
-    agent.chat(prompt, { maxTokens: 1000 })
-  );
-
-  // 整理关键信息
-  const decisions = agent.session.decisions;
-  const summary = _buildDecisionSummary(decisions, compressed);
-
-  agent.session.setPhase('INTENT');
-
-  return {
-    type: 'reply',
-    reply: `好的，让我整理一下目前的信息，你看看哪些需要调整：\n\n${summary}\n\n直接告诉我改哪些，我重新给你生成方案。`,
-    action: 'reconfigure',
-    phase: 'INTENT',
-    compressed,
-  };
-}
-
-// ============ 辅助函数 ============
+// ============================================================
+// 辅助函数
+// ============================================================
 
 /**
  * 格式化工具查询结果为用户可读的摘要
@@ -2057,7 +2107,6 @@ function _formatToolResult(data, dataSource) {
         return items.slice(0, 3).map(i => i.name || i.label || i.title || '').join('、');
       }
       case 'flyai_ai_search': {
-        // ai-search 返回的是文本方案
         if (typeof data === 'string') return data.substring(0, 100) + '...';
         if (data?.text) return data.text.substring(0, 100) + '...';
         return '';
@@ -2072,7 +2121,7 @@ function _formatToolResult(data, dataSource) {
 }
 
 /**
- * 检查缺失的必填项（v2 架构：cities 也作为必填项）
+ * 检查缺失的必填项（cities 也作为必填项）
  */
 function _checkMissing(decisions) {
   const missing = [];
@@ -2110,9 +2159,7 @@ async function _saveMemories(agent, _tripId, sessionMd) {
   if (!destination || !draft) return;
 
   try {
-    // 只提取用户偏好，不再生成行程摘要
     await _extractPreferences(agent, sessionMd);
-
     const stats = agent.memory.getStats();
     Logger.info('orchestrator', `记忆写入完成: ${stats.total} 条 (偏好 ${stats.preferences} 项)`);
   } catch (e) {
@@ -2163,7 +2210,7 @@ async function _extractPreferences(agent, sessionMd) {
   const result = await _callWithRetry([
     { role: 'system', content: systemPrompt },
     { role: 'user', content: userPrompt },
-  ], { maxTokens: 2000, temperature: 0.1, timeoutMs: 60000 });
+  ], { maxTokens: 8000, temperature: 0.1, timeoutMs: 60000 });
 
   const parsed = _extractJson(result);
 
@@ -2177,8 +2224,6 @@ async function _extractPreferences(agent, sessionMd) {
     Logger.warn('orchestrator', '偏好提取结果无效', result?.substring?.(0, 200));
   }
 }
-
-// v2 已移除：_updateDraft（已被 _mergeSegmentDrafts 取代）
 
 /**
  * 构建决策摘要（重新生成时用）

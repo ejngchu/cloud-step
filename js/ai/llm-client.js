@@ -198,7 +198,7 @@ async function _callAPIWithRetry(messages, config, attempt = 0) {
   const apiKey = _apiKey();
   // apiKey 为空时走 proxy-server 代理（Key 由服务端注入）
   const maxRetries = config.maxRetries != null ? config.maxRetries : 3;
-  const safeMaxTokens = Number(config.maxTokens) || 12000;
+  const safeMaxTokens = Number(config.maxTokens) || 16000;
   const body = {
     model: MODEL,
     messages,
@@ -456,7 +456,7 @@ export function plannerRequest(p) {
   return _callWithRetry([
     { role: 'system', content: systemPrompt },
     { role: 'user', content: userPrompt }
-  ], { temperature: 0.4, maxTokens: 16000, response_format: { type: 'json_object' } }).then(text => {
+  ], { temperature: 0.4, maxTokens: MAX_OUTPUT_TOKENS, response_format: { type: 'json_object' } }).then(text => {
     const parsed = _extractJson(text);
     const itinerary = _normalizeItinerary(parsed, p);
     const reasoning = Array.isArray(parsed.reasoning) ? parsed.reasoning
@@ -493,7 +493,7 @@ export function modifierRequest(currentItinerary, instruction) {
   return _callWithRetry([
     { role: 'system', content: Prompts.modifierSystemPrompt() },
     { role: 'user', content: Prompts.modifierUserPrompt(compact, instruction) }
-  ], { temperature: 0.4, maxTokens: 3500, response_format: { type: 'json_object' } }).then(text => {
+  ], { temperature: 0.4, maxTokens: MAX_OUTPUT_TOKENS, response_format: { type: 'json_object' } }).then(text => {
     const parsed = _extractJson(text);
     const base = {
       destination: currentItinerary.meta?.destination || '',
@@ -513,7 +513,7 @@ export function requestRevision(currentItinerary, validation, userParams) {
   return _callWithRetry([
     { role: 'system', content: Prompts.revisionSystemPrompt() },
     { role: 'user', content: Prompts.revisionUserPrompt(userParams, validation) }
-  ], { temperature: 0.3, maxTokens: 16000, response_format: { type: 'json_object' }, timeoutMs: 180000 }).then(text => {
+  ], { temperature: 0.3, maxTokens: MAX_OUTPUT_TOKENS, response_format: { type: 'json_object' }, timeoutMs: 180000 }).then(text => {
     const parsed = _extractJson(text);
     const itinerary = _normalizeItinerary(parsed, userParams || {});
     return { itinerary, reasoning: parsed.reasoning || ['已按预算压缩。'] };
@@ -531,7 +531,7 @@ export function discoverPOI(city, tags, count) {
   return _callWithRetry([
     { role: 'system', content: Prompts.discoverPOISystemPrompt() },
     { role: 'user', content: Prompts.discoverPOIUserPrompt(cityName, center, tagList, wantCount) }
-  ], { temperature: 0.6, maxTokens: 3000, response_format: { type: 'json_object' } }).then(text => {
+  ], { temperature: 0.6, maxTokens: MAX_OUTPUT_TOKENS, response_format: { type: 'json_object' } }).then(text => {
     const parsed = _extractJson(text);
     const pois = (Array.isArray(parsed.pois) ? parsed.pois : []).map(p => ({
       id: p.id || ('dyn-' + Math.random().toString(36).slice(2, 8)),
@@ -556,7 +556,7 @@ export function ask(userText, systemText) {
   return _callAPI([
     { role: 'system', content: sys },
     { role: 'user', content: String(userText || '') }
-  ], { temperature: 0.7, maxTokens: 300 });
+  ], { temperature: 0.7, maxTokens: 16000 });
 }
 
 export { _extractJson };

@@ -14,11 +14,10 @@ const { execFile, spawn } = require('child_process');
 const os = require('os');
 
 const PORT = 3001;
-const API_BASE = 'https://opencode.ai';
+const API_BASE = 'https://v2.aicodee.com/v1';
 
-// MiniMax LLM API Key（服务端保存，前端不可见）
-const MINIMAX_API_KEY = process.env.MINIMAX_API_KEY || 'gw-8206c42f-7d37-4cc1-85ea-eb49141d2a81';
-const MINIMAX_HOST = 'minnimax.chat';
+const MINIMAX_API_KEY = process.env.MINIMAX_API_KEY || 'sk-2d582088a6301debd266daa07bc1df96';
+const MINIMAX_HOST = 'v2.aicodee.com';
 
 // ============ 文件日志持久化 ============
 const LOG_DIR = path.join(__dirname, 'logs');
@@ -334,6 +333,16 @@ function proxyLlm(req, res, llmPath) {
             if (finishReason === 'length') {
               console.warn(`[LLM Proxy #${reqId}] ⚠️ 输出被截断（finish_reason=length）！当前 max_tokens=${reqInfo.maxTokens}，实际输出 completion_tokens=${usage.completion_tokens}`);
             }
+            // 429 限流时保存完整请求体到文件，方便手动复现测试
+            if (proxyRes.statusCode === 429) {
+              try {
+                const reqBodyPath = path.join(LOG_DIR, `429-request-${reqId}-${Date.now()}.json`);
+                fs.writeFileSync(reqBodyPath, body.toString('utf-8'));
+                console.warn(`[LLM Proxy #${reqId}] ⚠️ 429 限流！请求体已保存到: ${reqBodyPath}`);
+              } catch (e) {
+                console.error(`[LLM Proxy #${reqId}] 保存 429 请求体失败:`, e.message);
+              }
+            }
             // 记录响应内容首尾，用于判断方案是否完整
             const previewHead = content.substring(0, 120).replace(/\n/g, ' ');
             const previewTail = content.substring(Math.max(0, content.length - 200)).replace(/\n/g, ' ');
@@ -353,10 +362,10 @@ function proxyLlm(req, res, llmPath) {
       });
     });
 
-    // LLM 请求可能需要 3-5 分钟（长行程生成），设 300s 超时
-    proxyReq.setTimeout(300000, () => {
-      console.error(`[LLM Proxy #${reqId}] 请求超时（300s）`);
-      proxyReq.destroy(new Error('LLM upstream timeout (300s)'));
+    // LLM 请求可能需要 5-10 分钟（长行程生成 + MiniMax-M3 推理模型思考时间长），设 600s 超时
+    proxyReq.setTimeout(600000, () => {
+      console.error(`[LLM Proxy #${reqId}] 请求超时（600s）`);
+      proxyReq.destroy(new Error('LLM upstream timeout (600s)'));
     });
 
     proxyReq.on('error', (e) => {

@@ -43,6 +43,37 @@ function _deepMerge(target, source) {
   }
 }
 
+/**
+ * 派生 session 状态（纯函数，不依赖实例）
+ *
+ * 状态：gathering_info / ready_to_generate / plan_ready / confirmed
+ * 与 dialog-orchestrator.js 的 _deriveState 保持一致逻辑
+ *
+ * @param {object} data - session raw data（localStorage 中存储的格式）
+ * @returns {string}
+ */
+function _deriveSessionState(data) {
+  if (!data) return 'gathering_info';
+  // 已确认归档
+  if (data.confirmed === true) return 'confirmed';
+  // 已生成方案
+  if (data.currentDraft) return 'plan_ready';
+  // 必填项齐全，待生成
+  const kd = data.keyDecisions || {};
+  const required = ['destination', 'days', 'people', 'budget', 'startCity', 'transportMode', 'cities'];
+  const missing = required.filter(f => {
+    const v = kd[f];
+    if (v == null) return true;
+    if (typeof v === 'string' && v.trim() === '') return true;
+    if (Array.isArray(v) && v.length === 0) return true;
+    if (typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0) return true;
+    return false;
+  });
+  if (missing.length === 0) return 'ready_to_generate';
+  // 收集信息中
+  return 'gathering_info';
+}
+
 export class SessionStore {
   constructor() {
     this.current = this._loadOrCreate();
@@ -50,6 +81,9 @@ export class SessionStore {
 
   /**
    * 创建新 session
+   *
+   * 派生状态架构：不存储 phase，状态由 _deriveState() 纯计算得出
+   * 状态字段：gathering_info / ready_to_generate / plan_ready / confirmed
    */
   _create() {
     const id = 's_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
@@ -58,25 +92,24 @@ export class SessionStore {
       title: '',                // session 标题（LLM 生成，确认时更新）
       createdAt: Date.now(),
       updatedAt: Date.now(),
-      phase: 'INTENT',           // INTENT / EXPLORER / ORCHESTRATOR / CONFIRMED / REJECTED
-      role: 'intent',            // 当前 agent 角色
-      rounds: [],                // 对话轮次（供 LLM 理解上下文，AI回复截断到300字）
+      role: 'planner',           // 统一角色架构
+      rounds: [],                // 对话轮次（供 LLM 理解上下文，AI回复完整保留）
       keyDecisions: {},          // 关键决策（增量合并）
       currentDraft: '',          // 当前方案 Markdown
+      confirmed: false,          // 方案是否已确认归档（与 compressed 区分，reject 也会设置 compressed）
       compressed: null,          // 压缩后的上下文摘要
       uiMessages: [],            // UI 完整对话历史（供刷新后恢复界面）
-      // 动态标志字段（v2 修复：纳入 schema 避免脏状态）
-      _pendingGeneration: false,
-      _pendingNewTrip: false,
-      _reviewDone: false,
-      _reviewResult: null,
-      _pendingMerge: false,
-      _lastDiscussion: null,
+      // 上下文缓存字段（非流程控制，仅辅助 LLM 决策）
+      _reviewResult: null,       // 上一轮方案审核结果
+      _lastDiscussion: null,     // 上一轮讨论内容（供 merge 判断）
+      _pendingModification: null,  // 待确认的方案修改（modify_plan 先给建议，confirmed_modify_plan 才真正修改）
     };
   }
 
   /**
    * 加载或创建 session
+   *
+   * schema 迁移：补全旧 session 缺失的字段（含从 phase 架构迁移到派生状态架构）
    */
   _loadOrCreate() {
     try {
@@ -86,7 +119,6 @@ export class SessionStore {
         const data = localStorage.getItem(SESSION_PREFIX + activeId);
         if (data) {
           const parsed = JSON.parse(data);
-          // schema 迁移：补全旧 session 缺失的字段
           const defaults = this._create();
           const migrated = {
             ...defaults,
@@ -94,14 +126,20 @@ export class SessionStore {
             keyDecisions: { ...parsed.keyDecisions },  // 浅拷贝避免共享引用
             rounds: Array.isArray(parsed.rounds) ? parsed.rounds : [],
             uiMessages: Array.isArray(parsed.uiMessages) ? parsed.uiMessages : [],
-            // 动态标志字段重置（避免刷新后误触发）
-            _pendingGeneration: false,
-            _pendingNewTrip: false,
-            _reviewDone: false,
+            // 派生状态架构字段迁移
+            confirmed: parsed.confirmed === true,  // 旧 session 默认 false
+            role: 'planner',  // 强制统一角色
+            // 上下文缓存字段重置（避免刷新后误用旧缓存）
             _reviewResult: null,
-            _pendingMerge: false,
             _lastDiscussion: null,
+            _pendingModification: null,
           };
+          // 清理已废弃的字段（phase + 5 个标志位）
+          delete migrated.phase;
+          delete migrated._pendingGeneration;
+          delete migrated._pendingNewTrip;
+          delete migrated._reviewDone;
+          delete migrated._pendingMerge;
           Logger.info('session-store', '恢复 session:', migrated.id);
           return migrated;
         }
@@ -132,13 +170,15 @@ export class SessionStore {
    * 添加一轮对话
    * @param {string} userMsg - 用户消息
    * @param {string} aiMsg - AI 回复（完整保留）
-   * @param {object} decisions - 本轮决策（增量）
+   * @param {object} decisions - 本轮决策（增量合并到 keyDecisions）
+   * @param {object} meta - 元信息快照 { state, action, tool?, source? }（仅记录，不参与流程控制）
    */
-  addRound(userMsg, aiMsg, decisions = {}) {
+  addRound(userMsg, aiMsg, decisions = {}, meta = {}) {
     this.current.rounds.push({
       user: userMsg || '',
       ai: aiMsg || '',  // 完整保留 LLM 回复（1M tokens 上下文无需截断）
       decisions,
+      meta,  // 派生状态 + action 快照，便于回溯调试
       ts: Date.now(),
     });
 
@@ -221,11 +261,13 @@ ${roundsText}
   /**
    * 序列化为 Markdown（给 LLM 看）
    * 完整保留所有轮次（1M tokens 上下文足够，无需截断）
+   *
+   * 注：派生状态不存储，由 dialog-orchestrator 的 _deriveState() 计算
    */
   toMarkdown() {
     const s = this.current;
     let md = `# Session ${s.id}\n`;
-    md += `**阶段**: ${s.phase} | **角色**: ${s.role} | **轮次**: ${s.rounds.length}\n\n`;
+    md += `**角色**: ${s.role} | **轮次**: ${s.rounds.length} | **已确认**: ${s.confirmed ? '是' : '否'}\n\n`;
 
     // 关键决策
     md += `## 关键决策\n`;
@@ -246,7 +288,11 @@ ${roundsText}
         md += `### 第 ${i + 1} 轮\n`;
         md += `**用户**: ${r.user}\n\n`;
         md += `**AI**: ${r.ai}\n\n`;
-        md += `**本轮决策**: ${JSON.stringify(r.decisions)}\n\n`;
+        md += `**本轮决策**: ${JSON.stringify(r.decisions)}\n`;
+        if (r.meta && Object.keys(r.meta).length > 0) {
+          md += `**状态快照**: ${JSON.stringify(r.meta)}\n`;
+        }
+        md += `\n`;
       });
     }
 
@@ -259,18 +305,14 @@ ${roundsText}
   }
 
   /**
-   * 更新阶段
-   */
-  setPhase(phase) {
-    this.current.phase = phase;
-    this._save();
-  }
-
-  /**
-   * 更新角色
+   * 更新角色（统一架构：仅 planner）
+   * 兼容旧调用：传入其他角色名会被忽略
    */
   setRole(role) {
-    this.current.role = role;
+    if (role && role !== 'planner') {
+      Logger.info('session-store', `统一角色架构，忽略角色切换: ${role} → planner`);
+    }
+    this.current.role = 'planner';
     this._save();
   }
 
@@ -290,10 +332,12 @@ ${roundsText}
   }
 
   /**
-   * 获取修改轮次数（仅 ORCHESTRATOR 阶段的修改轮次）
+   * 获取修改轮次数（基于 rounds.meta.action 判断）
    */
   get modifyRoundCount() {
-    return this.current.rounds.filter(r => r.decisions && r.decisions.modification).length;
+    return this.current.rounds.filter(r =>
+      r.meta && r.meta.action === 'modify_plan'
+    ).length;
   }
 
   /**
@@ -352,7 +396,7 @@ ${roundsText}
 
   /**
    * 列出所有 session（按更新时间倒序）
-   * @returns {Array} 不含完整内容，仅元信息
+   * @returns {Array} 不含完整内容，仅元信息（含派生状态）
    */
   listAll() {
     const sessions = [];
@@ -366,7 +410,9 @@ ${roundsText}
           title: data.title || this._autoTitle(data),
           destination: data.keyDecisions?.destination || null,
           days: data.keyDecisions?.days || null,
-          phase: data.phase,
+          // 派生状态（不存储 phase，由数据计算得出）
+          state: _deriveSessionState(data),
+          confirmed: data.confirmed === true,
           createdAt: data.createdAt,
           updatedAt: data.updatedAt,
           isActive: data.id === localStorage.getItem(ACTIVE_SESSION_KEY),
